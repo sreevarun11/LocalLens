@@ -13,13 +13,15 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
+import { useReportPdf } from '../components/reports/useReportPdf';
 
 export const ReportsListPage: React.FC = () => {
   const navigate = useNavigate();
   const { isAuthenticated, isLoading: authLoading } = useAuth();
   const [reports, setReports] = useState<any[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const { downloadingId, downloadError, handleDownloadPdf, handlePreviewPdf } = useReportPdf();
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
@@ -29,23 +31,11 @@ export const ReportsListPage: React.FC = () => {
 
     if (isAuthenticated) {
       api.listReports()
-        .then((data) => setReports(data || []))
-        .catch(console.error)
+        .then((data) => { setLoadFailed(false); setReports(data || []); })
+        .catch(() => setLoadFailed(true))
         .finally(() => setIsLoading(false));
     }
   }, [isAuthenticated, authLoading, navigate]);
-
-  const handleDownloadPdf = async (reportId: string, title: string) => {
-    setDownloadingId(reportId);
-    try {
-      await api.downloadReportPdf(reportId, `${title.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`);
-    } catch (e) {
-      console.error('Download error:', e);
-      window.open(api.getPdfUrl(reportId, true), '_blank');
-    } finally {
-      setDownloadingId(null);
-    }
-  };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
@@ -57,7 +47,7 @@ export const ReportsListPage: React.FC = () => {
             <span>Decision Reports</span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            Archival, QR-verified neighborhood intelligence reports stored with cryptographic authenticity digests.
+            Download a private report or check its registration and file digest.
           </p>
         </div>
 
@@ -70,8 +60,11 @@ export const ReportsListPage: React.FC = () => {
         </Link>
       </div>
 
+      {downloadError && <p role="alert" className="text-sm text-rose-700">{downloadError}</p>}
       {/* Reports List */}
-      {isLoading ? (
+      {loadFailed && !isLoading ? (
+        <p role="alert" className="sheet p-5 text-sm text-slate-700">Couldn’t load your reports. <button type="button" className="text-pine font-semibold" onClick={() => window.location.reload()}>Try again</button></p>
+      ) : isLoading ? (
         <div className="space-y-4">
           {[1, 2, 3].map((i) => (
             <div key={i} className="h-24 bg-slate-100 rounded-3xl animate-pulse" />
@@ -152,15 +145,14 @@ export const ReportsListPage: React.FC = () => {
                   <span>Download PDF</span>
                 </button>
 
-                <a
-                  href={api.getPdfUrl(report.id, true)}
-                  target="_blank"
-                  rel="noreferrer"
+                <button
+                  type="button"
+                  onClick={() => handlePreviewPdf(report.id)}
                   className="p-2 text-slate-600 hover:text-navy-900 hover:bg-slate-100 rounded-xl transition-colors border border-slate-200"
                   title="Open PDF in new tab"
                 >
                   <ExternalLink className="w-4 h-4" />
-                </a>
+                </button>
 
                 <Link
                   to={`/verify/${report.id}`}

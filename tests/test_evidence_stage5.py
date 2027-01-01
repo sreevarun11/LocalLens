@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import REPORTS_DIR, app
 from backend.app.schemas.base import (
     ModuleResult,
     EvidenceItem,
@@ -559,7 +559,7 @@ class TestEvidenceStage5(unittest.TestCase):
         ]
 
         test_pdf_id = f"test_stage5_{uuid.uuid4().hex[:8]}"
-        out_path = os.path.join("data", "reports", f"{test_pdf_id}.pdf")
+        out_path = os.path.join(REPORTS_DIR, f"{test_pdf_id}.pdf")
 
         pdf_path = generate_report_pdf(
             output_path=out_path,

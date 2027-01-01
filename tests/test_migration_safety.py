@@ -14,23 +14,24 @@ Verifies:
 10. Refusal to overwrite: refuses to overwrite, truncate, or reuse pre-existing data.
 11. NULL updated_at resolution: falls back to created_at matching application lifecycle semantics.
 12. Genuinely invalid rows: rolls back transaction if both timestamps or required fields are missing.
-13. Production SQLite dataset verification: asserts all 457 users sanitize without null constraint violations.
+13. Offline source validation and refusal to use the configured database during tests.
 
-Note: Isolated tests only. Does not connect to or alter any live Supabase database.
+Uses in-memory SQLite and simulated PostgreSQL connections.
 """
 
 import unittest
 import sqlite3
 import re
 from pathlib import Path
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import tests  # Ensure migration tests cannot load host settings.
 from scripts.migrate_to_postgres import (
     TABLE_ORDER,
-    SQLITE_DB_PATH,
+    _run_connected_migration,
     sanitize_row,
     check_target_populated,
     execute_data_migration,
@@ -297,10 +298,15 @@ class MigrationSafetyTests(unittest.TestCase):
             existing_tables=["users", "profiles"],
             target_counts={"users": 100, "profiles": 100}
         )
-        with patch("psycopg2.connect", return_value=mock_conn):
-            exit_code = run_migration(["--db-url", "postgresql://test:test@localhost:5432/test"])
-            self.assertEqual(exit_code, 1, "Must refuse to execute and return code 1")
-            self.assertFalse(mock_conn.committed, "Must never commit writes to populated target")
+        exit_code = _run_connected_migration(mock_conn, dry_run=False)
+        self.assertEqual(exit_code, 1, "Must refuse to execute and return code 1")
+        self.assertFalse(mock_conn.committed, "Must never commit writes to populated target")
+
+    def test_cli_refuses_database_access_during_tests(self):
+        with patch("psycopg2.connect") as connect:
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                run_migration(["--dry-run"])
+            connect.assert_not_called()
 
     def test_sanitize_row_boolean_handling(self):
         """Test boolean conversion for PostgreSQL strict BOOLEAN type."""
@@ -346,36 +352,15 @@ class MigrationSafetyTests(unittest.TestCase):
         self.assertTrue(mock_pg.rolled_back)
         self.assertEqual(mock_pg.rollback_count, 1)
 
-    def test_production_sqlite_source_users_sanitization(self):
-        """Verify that all 457 production SQLite users sanitize with zero NULL updated_at values."""
-        if not SQLITE_DB_PATH.exists():
-            self.skipTest("Production SQLite database not found")
-
-        conn = sqlite3.connect(SQLITE_DB_PATH)
-        conn.row_factory = sqlite3.Row
-        cur = conn.cursor()
-        cur.execute("SELECT * FROM users")
-        rows = cur.fetchall()
-        conn.close()
-
-        self.assertEqual(len(rows), 457, "Production users count must be 457")
-        cols = rows[0].keys()
-        updated_at_idx = cols.index("updated_at")
-        created_at_idx = cols.index("created_at")
-
-        null_before = sum(1 for r in rows if r["updated_at"] is None)
-        self.assertEqual(null_before, 281, "Exactly 281 rows in SQLite have NULL updated_at")
-
-        sanitized_rows = [sanitize_row("users", cols, r) for r in rows]
-        null_after = sum(1 for r in sanitized_rows if r[updated_at_idx] is None)
-        self.assertEqual(null_after, 0, "After sanitization, 0 rows must have NULL updated_at")
-
-        # Verify that for the 281 rows, updated_at == created_at
-        for orig, sanitized in zip(rows, sanitized_rows):
-            if orig["updated_at"] is None:
-                self.assertEqual(sanitized[updated_at_idx], sanitized[created_at_idx])
-            else:
-                self.assertEqual(sanitized[updated_at_idx], orig["updated_at"])
+    def test_sqlite_source_users_sanitization(self):
+        """Exercise both timestamp cases without reading a production snapshot."""
+        rows = self.conn_sq.execute("SELECT * FROM users").fetchall()
+        self.assertTrue(any(row["updated_at"] is None for row in rows))
+        self.assertTrue(any(row["updated_at"] is not None for row in rows))
+        for row in rows:
+            cols = row.keys()
+            sanitized = sanitize_row("users", cols, row)
+            self.assertEqual(sanitized[cols.index("updated_at")], row["updated_at"] or row["created_at"])
 
 if __name__ == "__main__":
     unittest.main()

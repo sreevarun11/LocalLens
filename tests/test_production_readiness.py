@@ -5,7 +5,7 @@ import hashlib
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.config import settings
 from backend.app.db.repository import Repository
 from backend.app.auth.tokens import create_access_token
@@ -50,13 +50,14 @@ class TestProductionReadiness(unittest.TestCase):
         )
 
     def test_01_jwt_secret_enforcement_in_production(self):
-        """Production must fail loudly if SUPABASE_JWT_SECRET is missing, short, or legacy default."""
-        with patch.object(settings, "ENVIRONMENT", "production"):
+        """Production must fail loudly if JWT_SECRET and legacy SUPABASE_JWT_SECRET are missing, short, or legacy default."""
+        with patch.object(settings, "ENVIRONMENT", "production"), \
+             patch.object(settings, "JWT_SECRET", ""):
             # Missing / None
             with patch.object(settings, "SUPABASE_JWT_SECRET", None):
                 with self.assertRaises(RuntimeError) as ctx:
                     settings.get_jwt_secret()
-                self.assertIn("SUPABASE_JWT_SECRET", str(ctx.exception))
+                self.assertIn("JWT_SECRET", str(ctx.exception))
 
             # Too short (< 32 chars)
             with patch.object(settings, "SUPABASE_JWT_SECRET", "short_secret_key"):
@@ -68,12 +69,18 @@ class TestProductionReadiness(unittest.TestCase):
             with patch.object(settings, "SUPABASE_JWT_SECRET", "locallens_super_secure_secret_key_4.0"):
                 with self.assertRaises(RuntimeError) as ctx:
                     settings.get_jwt_secret()
-                self.assertIn("SUPABASE_JWT_SECRET", str(ctx.exception))
+                self.assertIn("JWT_SECRET", str(ctx.exception))
 
-            # Valid production key
+            # Valid legacy fallback key
             valid_secret = "a" * 32
             with patch.object(settings, "SUPABASE_JWT_SECRET", valid_secret):
                 self.assertEqual(settings.get_jwt_secret(), valid_secret)
+
+            # JWT_SECRET takes precedence over SUPABASE_JWT_SECRET
+            primary_secret = "b" * 32
+            with patch.object(settings, "JWT_SECRET", primary_secret), \
+                 patch.object(settings, "SUPABASE_JWT_SECRET", valid_secret):
+                self.assertEqual(settings.get_jwt_secret(), primary_secret)
 
     def test_02_cors_origins_enforcement_in_production(self):
         """Production CORS must require explicit non-localhost domains and reject empty origins."""

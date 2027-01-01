@@ -8,19 +8,30 @@ import hmac
 import logging
 from datetime import datetime
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 from backend.app.auth.argon2_utils import hash_secret, verify_secret
-from backend.app.config import settings
+from backend.app.config import DATA_DIR, TEST_DATA_DIR, settings
 
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "data", "locallens_dev.db")
+DB_PATH = str(DATA_DIR / ("test.db" if TEST_DATA_DIR else "locallens_dev.db"))
 MIGRATION_SQL_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "migrations", "001_initial_schema.sql")
+SHORTLIST_MIGRATION_PATH = os.path.join(os.path.dirname(MIGRATION_SQL_PATH), "003_shortlist.sql")
+GOOGLE_MIGRATION_PATH = os.path.join(os.path.dirname(MIGRATION_SQL_PATH), "002_google_oauth.sql")
 
 def get_database_mode() -> str:
     """Returns 'postgresql' or 'sqlite' depending on configuration."""
-    if settings.DATABASE_URL:
+    if TEST_DATA_DIR is not None:
+        if settings.DATABASE_URL:
+            raise RuntimeError("Test storage cannot use an external database.")
+        return "sqlite"
+    if settings.ENVIRONMENT == "test":
+        raise RuntimeError("Test mode must be selected before importing the application.")
+    if (settings.DATABASE_URL or "").strip():
         return "postgresql"
+    if settings.ENVIRONMENT == "production":
+        raise RuntimeError("Production requires a PostgreSQL DATABASE_URL.")
     return "sqlite"
 
 class PostgresCursorWrapper:
@@ -86,6 +97,22 @@ class PostgresConnectionWrapper:
     def close(self):
         return self._conn.close()
 
+def _pg_connect_kwargs(dsn: str) -> dict[str, Any]:
+    """Builds safe psycopg2 connection kwargs (10s cold-start timeout and TLS for non-localhost DBs)."""
+    kwargs: dict[str, Any] = {"connect_timeout": 10}
+    try:
+        parsed = urlparse(dsn)
+        host = (parsed.hostname or "").lower()
+        query_params = parse_qs(parsed.query)
+        is_localhost = host in ("localhost", "127.0.0.1", "::1", "")
+        if not is_localhost or settings.ENVIRONMENT == "production":
+            ssl_vals = query_params.get("sslmode")
+            kwargs["sslmode"] = ssl_vals[0] if ssl_vals and ssl_vals[0] else "require"
+    except Exception:
+        pass
+    return kwargs
+
+
 def get_connection():
     """
     Returns an active database connection.
@@ -98,19 +125,19 @@ def get_connection():
         try:
             import psycopg2
             import psycopg2.extras
-            conn = psycopg2.connect(settings.DATABASE_URL)
+            conn = psycopg2.connect(settings.DATABASE_URL, **_pg_connect_kwargs(settings.DATABASE_URL or ""))
             return PostgresConnectionWrapper(conn)
-        except Exception as e:
+        except Exception:
             if settings.ENVIRONMENT == "production":
-                logger.critical(f"FATAL: Production PostgreSQL connection failed: {e}")
-                raise RuntimeError(f"Production database connection failed: {e}") from e
-            else:
-                logger.warning(f"PostgreSQL connection failed ({e}). Falling back to local SQLite for development.")
+                raise RuntimeError("Production database connection failed.") from None
+            logger.warning("PostgreSQL connection failed. Falling back to local SQLite for development.")
 
     # SQLite connection for local development
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    if TEST_DATA_DIR:
+        conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
@@ -126,24 +153,59 @@ def verify_password(password: str, password_hash: str, salt: str = "") -> bool:
         return hmac.compare_digest(key.hex(), password_hash)
     return False
 
+def check_postgres_schema():
+    """Check required relations without running migrations on every server start."""
+    conn = get_connection()
+    try:
+        if not isinstance(conn, PostgresConnectionWrapper):
+            raise RuntimeError("PostgreSQL is configured but unavailable.")
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+        """)
+        required = {
+            "users", "profiles", "recovery_codes", "sessions", "user_preferences",
+            "report_credits", "search_history", "saved_locations", "reports",
+            "report_data_snapshots", "report_properties", "payments", "feedback", "app_events",
+        }
+        if not required.issubset({r[0] for r in cursor.fetchall()}):
+            raise RuntimeError("PostgreSQL schema is incomplete. Apply the LocalLens migration first.")
+        cursor.execute("""SELECT column_name FROM information_schema.columns
+                          WHERE table_schema = 'public' AND table_name = 'saved_locations'""")
+        if not {"postal_place_id", "radius_m", "visit_checks"}.issubset({r[0] for r in cursor.fetchall()}):
+            raise RuntimeError("The shortlist requires migration 003.")
+        if settings.GOOGLE_CLIENT_ID:
+            cursor.execute("""SELECT column_name FROM information_schema.columns
+                              WHERE table_schema = 'public' AND table_name = 'users'""")
+            if not {"google_sub", "auth_provider"}.issubset({r[0] for r in cursor.fetchall()}):
+                raise RuntimeError("Google authentication requires migration 002.")
+    finally:
+        conn.close()
+
+
 def init_db():
     db_mode = get_database_mode()
     if db_mode == "postgresql":
+        conn = None
         try:
             conn = get_connection()
             cursor = conn.cursor()
-            if os.path.exists(MIGRATION_SQL_PATH):
-                with open(MIGRATION_SQL_PATH, "r", encoding="utf-8") as f:
-                    schema_sql = f.read()
-                cursor.executescript(schema_sql)
-                conn.commit()
-            conn.close()
+            if not isinstance(conn, PostgresConnectionWrapper):
+                raise RuntimeError("Cannot apply a PostgreSQL migration to SQLite.")
+            for path in (MIGRATION_SQL_PATH, GOOGLE_MIGRATION_PATH, SHORTLIST_MIGRATION_PATH):
+                with open(path, "r", encoding="utf-8") as f:
+                    cursor.executescript(f.read())
+            conn.commit()
             logger.info("PostgreSQL database initialized successfully.")
             return
-        except Exception as e:
+        except Exception:
             if settings.ENVIRONMENT == "production":
-                raise RuntimeError(f"Failed to initialize PostgreSQL schema in production: {e}") from e
-            logger.warning(f"Could not initialize PostgreSQL schema ({e}), falling back to SQLite initialization.")
+                raise RuntimeError("Failed to initialize PostgreSQL schema in production.") from None
+            logger.warning("Could not initialize PostgreSQL schema, falling back to SQLite initialization.")
+        finally:
+            if conn is not None:
+                conn.close()
 
     # SQLite schema initialization
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -304,6 +366,15 @@ def init_db():
     """)
 
     # Column migrations for existing tables if needed
+    cursor.execute("PRAGMA table_info(saved_locations)")
+    saved_columns = {row[1] for row in cursor.fetchall()}
+    if "visit_checks" not in saved_columns:
+        cursor.execute("ALTER TABLE saved_locations ADD COLUMN visit_checks TEXT NOT NULL DEFAULT '[]'")
+    if "postal_place_id" not in saved_columns:
+        cursor.execute("ALTER TABLE saved_locations ADD COLUMN postal_place_id TEXT")
+    if "radius_m" not in saved_columns:
+        cursor.execute("ALTER TABLE saved_locations ADD COLUMN radius_m INTEGER NOT NULL DEFAULT 1500")
+
     cursor.execute("PRAGMA table_info(users)")
     cols_dict = {col["name"]: dict(col) for col in cursor.fetchall()}
     existing_cols = set(cols_dict.keys())
@@ -338,6 +409,16 @@ def init_db():
         """)
         cursor.execute("DROP TABLE users_old")
 
+    # Add these after any legacy nullable-email table rebuild.
+    cursor.execute("PRAGMA table_info(users)")
+    columns = {row["name"] for row in cursor.fetchall()}
+    if "google_sub" not in columns:
+        cursor.execute("ALTER TABLE users ADD COLUMN google_sub TEXT")
+    if "auth_provider" not in columns:
+        cursor.execute("ALTER TABLE users ADD COLUMN auth_provider TEXT NOT NULL DEFAULT 'local'")
+    cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users (google_sub) WHERE google_sub IS NOT NULL")
+    # BEGIN IMMEDIATE serializes local account creation, including on legacy
+    # databases which may have ambiguous email addresses. Linking rejects these.
     # Indexes
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username)) WHERE username IS NOT NULL")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON recovery_codes (user_id)")
@@ -349,6 +430,3 @@ def init_db():
 
     conn.commit()
     conn.close()
-
-# Initialize tables on import
-init_db()

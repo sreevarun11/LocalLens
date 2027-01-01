@@ -1,6 +1,7 @@
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from backend.app.auth.tokens import decode_access_token
+from backend.app.config import settings
 from backend.app.db.repository import Repository
 
 security = HTTPBearer(auto_error=False)
@@ -51,7 +52,7 @@ def get_current_user(creds: HTTPAuthorizationCredentials | None = Depends(securi
     return user
 
 def get_current_verified_user(user: dict = Depends(get_current_user)) -> dict:
-    if not user.get("is_email_verified", True):
+    if settings.EMAIL_VERIFICATION_ENABLED and not user.get("is_email_verified", True):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Email verification required before generating reports. Please verify your email."

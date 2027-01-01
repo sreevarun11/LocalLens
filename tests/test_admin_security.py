@@ -3,7 +3,7 @@ import uuid
 import time
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.config import settings
 from backend.app.db.repository import Repository
 from backend.app.auth.tokens import create_access_token

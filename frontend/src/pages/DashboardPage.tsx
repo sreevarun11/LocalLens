@@ -17,16 +17,20 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
+import { useReportPdf } from '../components/reports/useReportPdf';
+import { reopen, type SavedPlace } from '../components/decision/places';
 
 export const DashboardPage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, credits, isEmailVerified, isAuthenticated, isLoading: authLoading, verifyEmailSimulate } = useAuth();
+  const { user, credits, isEmailVerified, canSimulateVerification, isAuthenticated, isLoading: authLoading, verifyEmailSimulate } = useAuth();
   
-  const [savedLocations, setSavedLocations] = useState<any[]>([]);
+  const [savedLocations, setSavedLocations] = useState<SavedPlace[]>([]);
+  const [reopenFailed, setReopenFailed] = useState(false);
   const [searchHistory, setSearchHistory] = useState<any[]>([]);
   const [recentReports, setRecentReports] = useState<any[]>([]);
+  const [unavailable, setUnavailable] = useState({ saved: false, history: false, reports: false });
   const [isLoadingData, setIsLoadingData] = useState(true);
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const { downloadingId, downloadError, handleDownloadPdf, handlePreviewPdf } = useReportPdf();
 
   useEffect(() => {
     if (!authLoading && !isAuthenticated) {
@@ -35,29 +39,22 @@ export const DashboardPage: React.FC = () => {
     }
 
     if (isAuthenticated) {
-      Promise.all([
-        api.getSavedLocations().catch(() => []),
-        api.getSearchHistory().catch(() => []),
-        api.listReports().catch(() => [])
-      ]).then(([saved, history, reports]) => {
-        setSavedLocations(saved || []);
-        setSearchHistory(history || []);
-        setRecentReports(reports || []);
-      }).finally(() => setIsLoadingData(false));
+      let current = true;
+      setIsLoadingData(true);
+      Promise.allSettled([api.getSavedLocations(), api.getSearchHistory(), api.listReports()])
+        .then(([saved, history, reports]) => {
+          if (!current) return;
+          setUnavailable({
+            saved: saved.status === 'rejected', history: history.status === 'rejected', reports: reports.status === 'rejected'
+          });
+          setSavedLocations(saved.status === 'fulfilled' ? saved.value : []);
+          setSearchHistory(history.status === 'fulfilled' ? history.value : []);
+          setRecentReports(reports.status === 'fulfilled' ? reports.value : []);
+          setIsLoadingData(false);
+        });
+      return () => { current = false; };
     }
-  }, [isAuthenticated, authLoading, navigate]);
-
-  const handleDownloadPdf = async (reportId: string, title: string) => {
-    setDownloadingId(reportId);
-    try {
-      await api.downloadReportPdf(reportId, `${title.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`);
-    } catch (e) {
-      console.error('PDF download error:', e);
-      window.open(api.getPdfUrl(reportId, true), '_blank');
-    } finally {
-      setDownloadingId(null);
-    }
-  };
+  }, [isAuthenticated, authLoading, user?.id, navigate]);
 
   if (authLoading || isLoadingData) {
     return (
@@ -77,10 +74,11 @@ export const DashboardPage: React.FC = () => {
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
       {/* Welcome Banner */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200 shadow-xs">
+      <div className="sheet flex flex-col sm:flex-row sm:items-center justify-between gap-4 p-6 sm:p-8">
         <div>
-          <h1 className="font-display text-2xl font-bold text-navy-900">
-            Welcome back, {user?.display_name}!
+          <p className="eyebrow text-pine mb-2">Your workspace</p>
+          <h1 className="font-display text-4xl sm:text-5xl text-ink">
+            Welcome back{user?.display_name ? `, ${user.display_name}` : ''}
           </h1>
           <p className="text-xs text-slate-500 mt-1">
             Manage your saved neighborhoods, decision reports, and account credits.
@@ -105,8 +103,8 @@ export const DashboardPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Verification Notice */}
-      {!isEmailVerified && (
+      {/* Verification Notice (Dev Simulation Only) */}
+      {!isEmailVerified && canSimulateVerification && (
         <div className="p-4 bg-amber-50 border border-amber-200 rounded-3xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0" />
@@ -129,7 +127,7 @@ export const DashboardPage: React.FC = () => {
       {/* Key Metric Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {/* Credits Card (Reports Remaining) */}
-        <div className="p-6 bg-gradient-to-br from-teal-500/10 via-teal-500/5 to-transparent bg-white rounded-3xl border border-teal-200/60 shadow-xs space-y-3">
+        <div className="p-6 bg-white rounded-3xl border border-teal-200/60 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase tracking-wider text-teal-800">
               Reports Remaining
@@ -140,23 +138,23 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline gap-2">
             <span className="font-display text-3xl font-extrabold text-navy-900">
-              {credits?.credits_remaining ?? 0}
+              {credits?.credits_remaining ?? '—'}
             </span>
             <span className="text-xs text-slate-500 font-medium">credits available</span>
           </div>
           <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-100">
-            <span>{credits?.credits_used ?? 0} reports generated</span>
+            <span>{credits?.credits_used ?? '—'} reports generated</span>
             <Link to="/payments" className="text-teal-700 font-bold hover:underline">
               Add Credits
             </Link>
           </div>
         </div>
 
-        {/* Saved Locations Summary */}
+        {/* My Shortlist Summary */}
         <div className="p-6 bg-white rounded-3xl border border-slate-200 shadow-xs space-y-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
-              Saved Locations
+              My Shortlist
             </span>
             <div className="p-2 bg-slate-100 text-slate-700 rounded-xl">
               <Bookmark className="w-4 h-4" />
@@ -164,7 +162,7 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline gap-2">
             <span className="font-display text-3xl font-extrabold text-navy-900">
-              {savedLocations.length}
+              {unavailable.saved ? '—' : savedLocations.length}
             </span>
             <span className="text-xs text-slate-500 font-medium">bookmarked</span>
           </div>
@@ -189,7 +187,7 @@ export const DashboardPage: React.FC = () => {
           </div>
           <div className="flex items-baseline gap-2">
             <span className="font-display text-3xl font-extrabold text-navy-900">
-              {searchHistory.length}
+              {unavailable.history ? '—' : searchHistory.length}
             </span>
             <span className="text-xs text-slate-500 font-medium">recent lookups</span>
           </div>
@@ -215,7 +213,7 @@ export const DashboardPage: React.FC = () => {
                 Recent Reports
               </h2>
               <p className="text-xs text-slate-500">
-                Permanent, QR-verified neighborhood decision reports generated on your account.
+                Your private PDFs and their public registry links.
               </p>
             </div>
           </div>
@@ -224,7 +222,8 @@ export const DashboardPage: React.FC = () => {
           </Link>
         </div>
 
-        {recentReports.length === 0 ? (
+        {downloadError && <p role="alert" className="text-sm text-rose-700">{downloadError}</p>}
+        {unavailable.reports ? <p role="status" className="text-sm text-slate-600">Reports could not be loaded.</p> : recentReports.length === 0 ? (
           <div className="text-center py-8 text-slate-400 space-y-2">
             <FileText className="w-8 h-8 mx-auto text-slate-300" />
             <p className="text-xs font-medium text-slate-600">No reports yet.</p>
@@ -267,15 +266,14 @@ export const DashboardPage: React.FC = () => {
                     <span>Download PDF</span>
                   </button>
 
-                  <a
-                    href={api.getPdfUrl(report.id, true)}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewPdf(report.id)}
                     className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors"
                     title="Open PDF in new tab"
                   >
                     <ExternalLink className="w-4 h-4" />
-                  </a>
+                  </button>
 
                   <Link
                     to={`/verify/${report.id}`}
@@ -292,21 +290,21 @@ export const DashboardPage: React.FC = () => {
         )}
       </div>
 
-      {/* Saved Locations & History Grids */}
+      {/* My Shortlist & History Grids */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Saved Locations Box */}
+        {/* My Shortlist Box */}
         <div className="bg-white p-6 rounded-3xl border border-slate-200 shadow-xs space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h2 className="font-display text-base font-bold text-navy-900 flex items-center gap-2">
               <Bookmark className="w-4 h-4 text-teal-600" />
-              <span>Saved Locations</span>
+              <span>My Shortlist</span>
             </h2>
             <Link to="/saved" className="text-xs text-teal-700 font-semibold hover:underline">
               View All
             </Link>
           </div>
 
-          {savedLocations.length === 0 ? (
+          {unavailable.saved ? <p role="status" className="text-sm text-slate-600">Saved locations could not be loaded.</p> : savedLocations.length === 0 ? (
             <div className="text-center py-6 text-slate-400 space-y-2">
               <Bookmark className="w-8 h-8 mx-auto text-slate-300" />
               <p className="text-xs font-medium text-slate-600">No saved locations yet.</p>
@@ -332,15 +330,24 @@ export const DashboardPage: React.FC = () => {
                       </span>
                     )}
                   </div>
-                  <Link
-                    to={`/explore?q=${encodeURIComponent(item.locality_name)}`}
+                  <button
+                    onClick={async () => {
+                      try {
+                        const location = await reopen(item);
+                        navigate('/explore', {state: {location, radius: item.radius_m}});
+                      } catch {
+                        setReopenFailed(true);
+                      }
+                    }}
+                    aria-label={'Reopen ' + item.locality_name}
                     className="p-2 text-slate-400 hover:text-teal-700 hover:bg-white rounded-lg transition-colors"
                     title="Explore again"
                   >
                     <ExternalLink className="w-4 h-4" />
-                  </Link>
+                  </button>
                 </div>
               ))}
+              {reopenFailed && <p role="alert">Could not reopen this saved location. Please try again.</p>}
             </div>
           )}
         </div>
@@ -357,7 +364,7 @@ export const DashboardPage: React.FC = () => {
             </Link>
           </div>
 
-          {searchHistory.length === 0 ? (
+          {unavailable.history ? <p role="status" className="text-sm text-slate-600">Recent searches could not be loaded.</p> : searchHistory.length === 0 ? (
             <div className="text-center py-6 text-slate-400 space-y-2">
               <History className="w-8 h-8 mx-auto text-slate-300" />
               <p className="text-xs font-medium text-slate-600">No recent searches yet.</p>
@@ -370,7 +377,9 @@ export const DashboardPage: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-2.5">
-              {searchHistory.slice(0, 4).map((item) => (
+              {searchHistory.filter((item, index, entries) => entries.findIndex(other =>
+                other.lat === item.lat && other.lng === item.lng && other.locality_name === item.locality_name
+              ) === index).slice(0, 4).map((item) => (
                 <div
                   key={item.id}
                   className="p-3.5 rounded-2xl border border-slate-100 bg-slate-50/50 hover:bg-slate-50 transition-colors flex items-center justify-between gap-3"

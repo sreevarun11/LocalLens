@@ -7,13 +7,14 @@ export interface User {
   email?: string;
   display_name: string;
   is_admin?: boolean;
+  auth_provider?: 'google' | 'linked' | 'local';
   is_email_verified: boolean;
   created_at: string;
 }
 
 export interface UserCredits {
-  credits_remaining: number;
-  credits_used: number;
+  credits_remaining: number | null;
+  credits_used: number | null;
   can_generate_report: boolean;
 }
 
@@ -23,7 +24,9 @@ interface AuthContextType {
   token: string | null;
   isAuthenticated: boolean;
   isEmailVerified: boolean;
+  canSimulateVerification: boolean;
   isLoading: boolean;
+  loginWithGoogle: (credential: string, currentPassword?: string) => Promise<void>;
   login: (usernameOrEmail: string, password: string) => Promise<void>;
   register: (usernameOrEmail: string, password: string, displayName?: string, email?: string) => Promise<string[] | undefined>;
   logout: () => void;
@@ -38,6 +41,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [credits, setCredits] = useState<UserCredits | null>(null);
   const [token, setToken] = useState<string | null>(localStorage.getItem('locallens_token'));
+  const [canSimulateVerification, setCanSimulateVerification] = useState<boolean>(!import.meta.env.PROD);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   // Initial user load if token present
@@ -47,20 +51,41 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
 
+    let active = true;
     api.getMe()
       .then((data) => {
+        if (!active) return;
         setUser(data.user);
         setCredits(data.credits);
+        if (!data.user?.is_email_verified && !import.meta.env.PROD) {
+          api.getHealth()
+            .then((h) => {
+              if (h?.environment === 'production') {
+                setCanSimulateVerification(false);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
-        // Expired or invalid token
+        if (!active || localStorage.getItem('locallens_token') !== token) return;
+        // A stale response must not clear a newer Google or password session.
         localStorage.removeItem('locallens_token');
         setToken(null);
         setUser(null);
         setCredits(null);
       })
-      .finally(() => setIsLoading(false));
+      .finally(() => { if (active) setIsLoading(false); });
+    return () => { active = false; };
   }, [token]);
+
+  const loginWithGoogle = async (credential: string, currentPassword?: string) => {
+    const data = await api.loginWithGoogle(credential, currentPassword);
+    localStorage.setItem('locallens_token', data.access_token);
+    setToken(data.access_token);
+    setUser(data.user);
+    setCredits(data.credits);
+  };
 
   const login = async (email: string, password: string) => {
     setIsLoading(true);
@@ -142,8 +167,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         token,
         isAuthenticated: !!user,
         isEmailVerified: !!user?.is_email_verified,
+        canSimulateVerification,
         isLoading,
         login,
+        loginWithGoogle,
         register,
         logout,
         verifyEmailSimulate,

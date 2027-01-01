@@ -1,9 +1,14 @@
+import asyncio
+import logging
 import time
+from google.auth.exceptions import TransportError
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2 import id_token
 from collections import defaultdict
 from fastapi import APIRouter, HTTPException, Depends, status, Request
 from fastapi.security import HTTPAuthorizationCredentials
-from pydantic import BaseModel, Field
-from backend.app.db.repository import Repository
+from pydantic import BaseModel, Field, SecretStr
+from backend.app.db.repository import GoogleIdentityConflict, GoogleLinkRequired, Repository
 from backend.app.auth.tokens import create_access_token
 from backend.app.auth.dependencies import get_current_user, security
 from backend.app.config import settings
@@ -44,6 +49,12 @@ class LoginRequest(BaseModel):
     email: str | None = None
     password: str
 
+class GoogleLoginRequest(BaseModel):
+    credential: SecretStr
+    client_id: str | None = Field(default=None, max_length=512)
+    current_password: SecretStr | None = None
+
+
 class RecoverPasswordRequest(BaseModel):
     username: str
     recovery_code: str
@@ -56,6 +67,7 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: dict
+    credits: dict | None = None
     recovery_codes: list[str] | None = None
 
 @router.post("/register", response_model=AuthResponse)
@@ -72,8 +84,8 @@ def register(req: RegisterRequest):
             detail="Username or email is required to register."
         )
 
-    # If username provided, user is verified (no email OTP required); if legacy email-only, require verification
-    is_verified = True if req.username else False
+    # Auto-verify accounts on registration when no SMTP email verification provider is enabled
+    is_verified = True if (req.username or not settings.EMAIL_VERIFICATION_ENABLED) else False
     raw_username = req.username or (req.email.split("@")[0] if req.email else "user")
     clean_username = raw_username.strip()
     if len(clean_username) < 3:
@@ -143,12 +155,112 @@ def login(req: LoginRequest, request: Request):
     token = create_access_token(
         user_id=user["id"],
         username_or_email=user.get("username") or user.get("email") or "user",
-        is_email_verified=True,
+        is_email_verified=bool(user.get("is_email_verified")),
         is_admin=user.get("is_admin", False)
     )
     Repository.create_session(user["id"], token)
 
     return AuthResponse(access_token=token, user=user)
+
+class GoogleSignInFailure(HTTPException):
+    """Only log fixed failure codes. Provider exceptions can include token claims."""
+
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(status_code, message)
+        self.public_code = code
+        logging.getLogger("locallens.google").warning("Google sign-in status=%d code=%s", status_code, code)
+
+
+class _GoogleTransport(GoogleRequest):
+    def __call__(self, *args, **kwargs):
+        kwargs["timeout"] = 6
+        return super().__call__(*args, **kwargs)
+
+
+def _verify_google(credential: str, client_id: str) -> tuple[str, str, str | None]:
+    if not credential or len(credential) > 16384:
+        raise ValueError()
+    transport = _GoogleTransport()
+    try:
+        # A freshly issued token can precede the local clock by a few seconds.
+        # The independent expiry check below still rejects all expired tokens.
+        claims = id_token.verify_oauth2_token(credential, transport, audience=client_id, clock_skew_in_seconds=30)
+    finally:
+        transport.session.close()
+    subject, email, exp = claims.get("sub"), claims.get("email"), claims.get("exp")
+    if (
+        claims.get("iss") not in ("accounts.google.com", "https://accounts.google.com")
+        or claims.get("aud") != client_id or claims.get("email_verified") is not True
+        or type(exp) is not int or exp <= time.time()
+        or not isinstance(subject, str) or not 1 <= len(subject) <= 255
+        or not subject.isascii() or not subject.isprintable() or any(c.isspace() for c in subject)
+        or not isinstance(email, str)
+    ):
+        raise ValueError()
+    email = email.strip().lower()
+    if (len(email) > 255 or email.count("@") != 1 or not all(email.split("@"))
+            or not email.isprintable() or any(c.isspace() for c in email)):
+        raise ValueError()
+    name = claims.get("name")
+    return subject, email, name if isinstance(name, str) and name.isprintable() else None
+
+
+def _google_session(subject: str, email: str, name: str | None, password: str | None):
+    try:
+        user = Repository.create_or_link_google_user(subject, email, name, password)
+    except (GoogleLinkRequired, GoogleIdentityConflict):
+        raise
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) in {"42703", "42P01"}:
+            raise GoogleSignInFailure(503, "GOOGLE_SCHEMA", "Google sign-in needs a server update.") from None
+        raise GoogleSignInFailure(503, "GOOGLE_ACCOUNT", "LocalLens could not open your account. Try again shortly.") from None
+    token = create_access_token(user["id"], user["username"], is_email_verified=True, is_admin=False)
+    if not Repository.create_session(user["id"], token):
+        raise RuntimeError("Session unavailable")
+    return AuthResponse(access_token=token, user=user, credits=Repository.get_credits(user["id"]))
+
+
+@router.post("/google", response_model=AuthResponse)
+async def google_login(req: GoogleLoginRequest, request: Request):
+    client_id = (settings.GOOGLE_CLIENT_ID or "").strip()
+    if not client_id:
+        raise GoogleSignInFailure(503, "GOOGLE_CONFIG", "Google sign-in is not configured on this server.")
+    # This is only a configuration check. The server always supplies the audience.
+    if req.client_id is not None and req.client_id != client_id:
+        raise GoogleSignInFailure(503, "GOOGLE_CONFIG", "The website and server use different Google clients.")
+    ip = request.client.host if request.client else "unknown"
+    key = f"google:{ip}"
+    _check_login_rate_limit(key)
+    try:
+        subject, email, name = await asyncio.to_thread(_verify_google, req.credential.get_secret_value(), client_id)
+    except TransportError:
+        raise GoogleSignInFailure(503, "GOOGLE_KEYS", "Cannot reach Google's verification service. Try again shortly.") from None
+    except Exception:
+        _record_failed_login(key)
+        raise GoogleSignInFailure(401, "GOOGLE_TOKEN", "Google could not verify this sign-in. Start again with Google.") from None
+
+    account_key = f"{ip}:{email}"
+    _check_login_rate_limit(account_key)
+    try:
+        password = req.current_password.get_secret_value() if req.current_password is not None else None
+        result = await asyncio.to_thread(_google_session, subject, email, name, password)
+    except GoogleSignInFailure:
+        raise
+    except GoogleLinkRequired:
+        raise GoogleSignInFailure(409, "GOOGLE_LINK", "Confirm your LocalLens password to link this account.") from None
+    except GoogleIdentityConflict:
+        _record_failed_login(account_key)
+        if password is not None:
+            raise GoogleSignInFailure(401, "GOOGLE_PROOF", "Could not confirm the password. Try again or use account recovery.") from None
+        raise GoogleSignInFailure(401, "GOOGLE_CONFLICT", "This account cannot be linked. Use your original sign-in method.") from None
+    except Exception as exc:
+        if getattr(exc, "pgcode", None) in {"42703", "42P01"}:
+            raise GoogleSignInFailure(503, "GOOGLE_SCHEMA", "Google sign-in needs a server update.") from None
+        raise GoogleSignInFailure(503, "GOOGLE_SESSION", "LocalLens could not start a session. Try again shortly.") from None
+    _reset_login_attempts(account_key)
+    _reset_login_attempts(key)
+    return result
+
 
 @router.post("/logout")
 def logout(creds: HTTPAuthorizationCredentials | None = Depends(security)):
@@ -207,7 +319,7 @@ def get_me(current_user: dict = Depends(get_current_user)):
 @router.post("/verify-email-simulate")
 def verify_email_simulate(current_user: dict = Depends(get_current_user)):
     """Backward compatibility endpoint."""
-    if settings.ENVIRONMENT == "production":
+    if settings.ENVIRONMENT == "production" or settings.DATABASE_URL:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Simulated email verification is disabled in production."

@@ -1,52 +1,53 @@
 import React from 'react';
-import { Routes, Route, Link } from 'react-router-dom';
+import { Routes, Route, Link, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { Navbar } from './components/common/Navbar';
 
 // Core Pages
 import { LandingPage } from './pages/LandingPage';
-import { ExplorePage } from './pages/ExplorePage';
-import { ComparePage } from './pages/ComparePage';
-import { DataSourcesPage } from './pages/DataSourcesPage';
-import { HowItWorksPage } from './pages/HowItWorksPage';
+const ExplorePage = React.lazy(() => import('./pages/ExplorePage').then(m => ({default: m.ExplorePage})));
+const ComparePage = React.lazy(() => import('./pages/ComparePage').then(m => ({default: m.ComparePage})));
+const DataSourcesPage = React.lazy(() => import('./pages/DataSourcesPage').then(m => ({default: m.DataSourcesPage})));
+const HowItWorksPage = React.lazy(() => import('./pages/HowItWorksPage').then(m => ({default: m.HowItWorksPage})));
 
 // Reports
-import { ReportBuilderPage } from './pages/ReportBuilderPage';
-import { ReportsListPage } from './pages/ReportsListPage';
-import { ReportDetailPage } from './pages/ReportDetailPage';
-import { PublicVerificationPage } from './pages/PublicVerificationPage';
+const ReportBuilderPage = React.lazy(() => import('./pages/ReportBuilderPage').then(m => ({default: m.ReportBuilderPage})));
+const ReportsListPage = React.lazy(() => import('./pages/ReportsListPage').then(m => ({default: m.ReportsListPage})));
+const ReportDetailPage = React.lazy(() => import('./pages/ReportDetailPage').then(m => ({default: m.ReportDetailPage})));
+const PublicVerificationPage = React.lazy(() => import('./pages/PublicVerificationPage').then(m => ({default: m.PublicVerificationPage})));
 
 // Auth & Account
-import { LoginPage } from './pages/LoginPage';
-import { RegisterPage } from './pages/RegisterPage';
-import { ForgotPasswordPage } from './pages/ForgotPasswordPage';
-import { ResetPasswordPage } from './pages/ResetPasswordPage';
-import { DashboardPage } from './pages/DashboardPage';
-import { SavedLocationsPage } from './pages/SavedLocationsPage';
-import { SearchHistoryPage } from './pages/SearchHistoryPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { PaymentsPage } from './pages/PaymentsPage';
+const LoginPage = React.lazy(() => import('./pages/LoginPage').then(m => ({default: m.LoginPage})));
+const RegisterPage = React.lazy(() => import('./pages/RegisterPage').then(m => ({default: m.RegisterPage})));
+const ForgotPasswordPage = React.lazy(() => import('./pages/ForgotPasswordPage').then(m => ({default: m.ForgotPasswordPage})));
+const DashboardPage = React.lazy(() => import('./pages/DashboardPage').then(m => ({default: m.DashboardPage})));
+const SavedLocationsPage = React.lazy(() => import('./pages/SavedLocationsPage').then(m => ({default: m.SavedLocationsPage})));
+const SearchHistoryPage = React.lazy(() => import('./pages/SearchHistoryPage').then(m => ({default: m.SearchHistoryPage})));
+const ProfilePage = React.lazy(() => import('./pages/ProfilePage').then(m => ({default: m.ProfilePage})));
+const PaymentsPage = React.lazy(() => import('./pages/PaymentsPage').then(m => ({default: m.PaymentsPage})));
 
 // Admin / Diagnostics
-import { AdminPage } from './pages/AdminPage';
+const AdminPage = React.lazy(() => import('./pages/AdminPage').then(m => ({default: m.AdminPage})));
 
 // Legal & Info
-import { AboutPage } from './pages/AboutPage';
-import { ContactPage } from './pages/ContactPage';
-import { PrivacyPage } from './pages/PrivacyPage';
-import { TermsPage } from './pages/TermsPage';
-import { CookiePolicyPage } from './pages/CookiePolicyPage';
+const AboutPage = React.lazy(() => import('./pages/AboutPage').then(m => ({default: m.AboutPage})));
+const ContactPage = React.lazy(() => import('./pages/ContactPage').then(m => ({default: m.ContactPage})));
+const PrivacyPage = React.lazy(() => import('./pages/PrivacyPage').then(m => ({default: m.PrivacyPage})));
+const TermsPage = React.lazy(() => import('./pages/TermsPage').then(m => ({default: m.TermsPage})));
+const CookiePolicyPage = React.lazy(() => import('./pages/CookiePolicyPage').then(m => ({default: m.CookiePolicyPage})));
 
 // Fallback
-import { NotFoundPage } from './pages/NotFoundPage';
+const NotFoundPage = React.lazy(() => import('./pages/NotFoundPage').then(m => ({default: m.NotFoundPage})));
 
 export const App: React.FC = () => {
   return (
     <AuthProvider>
       <div className="min-h-screen flex flex-col bg-slate-50 font-sans text-slate-800">
+        <a href="#content" className="sr-only focus:not-sr-only focus:fixed focus:z-50 focus:bg-white focus:p-4">Skip to content</a>
         <Navbar />
 
-        <main className="flex-1">
+        <main id="content" tabIndex={-1} className="flex-1 min-w-0">
+          <React.Suspense fallback={<p role="status" className="p-12 text-center">Loading page…</p>}>
           <Routes>
             {/* Core Exploration & Intelligence */}
             <Route path="/" element={<LandingPage />} />
@@ -65,7 +66,7 @@ export const App: React.FC = () => {
             <Route path="/login" element={<LoginPage />} />
             <Route path="/register" element={<RegisterPage />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-            <Route path="/reset-password" element={<ResetPasswordPage />} />
+            <Route path="/reset-password" element={<Navigate to="/forgot-password" replace />} />
             <Route path="/dashboard" element={<DashboardPage />} />
             <Route path="/saved" element={<SavedLocationsPage />} />
             <Route path="/history" element={<SearchHistoryPage />} />
@@ -85,6 +86,7 @@ export const App: React.FC = () => {
             {/* 404 Fallback */}
             <Route path="*" element={<NotFoundPage />} />
           </Routes>
+          </React.Suspense>
         </main>
 
         {/* Global Footer */}
@@ -94,8 +96,8 @@ export const App: React.FC = () => {
               <div className="flex items-center gap-3">
                 <img src="/logo.png" alt="LocalLens" className="h-6 w-auto" />
                 <div>
-                  <span className="font-bold text-slate-800 text-sm">LocalLens v4.0</span>
-                  <p className="text-xs text-slate-500">Evidence-grounded neighborhood intelligence & verifiable dossiers.</p>
+                  <span className="font-bold text-slate-800 text-sm">LocalLens</span>
+                  <p className="text-xs text-slate-500">Telangana · Map data © OpenStreetMap contributors · Postal data © GeoNames.</p>
                 </div>
               </div>
 
@@ -116,7 +118,7 @@ export const App: React.FC = () => {
                 <p className="text-slate-400">© 2026 LocalLens. All rights reserved.</p>
               </div>
 
-              <div className="flex items-center gap-4 text-slate-400">
+              <div className="flex flex-wrap justify-center items-center gap-x-4 gap-y-2 text-slate-500">
                 <Link to="/about" className="hover:text-slate-600">About</Link>
                 <Link to="/contact" className="hover:text-slate-600">Contact</Link>
                 <Link to="/privacy" className="hover:text-slate-600">Privacy Policy</Link>

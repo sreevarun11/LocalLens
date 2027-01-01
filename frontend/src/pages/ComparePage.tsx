@@ -1,19 +1,16 @@
-import React, { useState } from 'react';
-import { useLocation } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { SearchBar } from '../components/search/SearchBar';
+import { useAuth } from '../context/AuthContext';
+import { api, isPostalQuery } from '../services/api';
 import {
-  LocationDetails
+  LocationDetails,
+  PriorityKey
 } from '../types';
-import {
-  Scale,
-  CheckCircle2,
-  AlertTriangle,
-  CircleSlash,
-  ArrowRightLeft,
-  Layers,
-  Sparkles,
-  AlertCircle
-} from 'lucide-react';
+import { FileText } from 'lucide-react';
+import { categories, distance, labels, placeLabel, savePlace } from '../components/decision/places';
+import { Preferences, Radius, usePreferences } from '../components/decision/Preferences';
+import { Commute, useRoute, type Destination } from '../components/decision/Commute';
 
 interface ComparisonRow {
   category: string;
@@ -40,370 +37,178 @@ interface ComparisonSummary {
   rows: ComparisonRow[];
 }
 
-export const ComparePage: React.FC = () => {
-  const routerState = useLocation().state as { locationA?: LocationDetails } | undefined;
+function useSelector(initial:LocationDetails|undefined, query:string) {
+  const [location,setLocation]=useState<LocationDetails|null>(initial || null);
+  const [edited,setEdited]=useState(false);
+  useEffect(()=>{
+    if(edited || initial || !query || location) return;
+    const controller=new AbortController();
+    api.resolveSearchLink(query,controller.signal).then(point=>{
+      if(!controller.signal.aborted && point) setLocation(point);
+    }).catch(()=>{});
+    return ()=>controller.abort();
+  },[edited,query,initial,location]);
+  return {location,select:setLocation,query:edited?'':query,edit:()=>{setEdited(true);setLocation(null);}};
 
-  const [locA, setLocA] = useState<LocationDetails | null>(routerState?.locationA || null);
-  const [locB, setLocB] = useState<LocationDetails | null>(null);
+}
 
-  const [summary, setSummary] = useState<ComparisonSummary | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
-  const [loadWaterCrime, setLoadWaterCrime] = useState(false);
-  const [radiusM, setRadiusM] = useState<number>(1500);
-
-  const runComparison = async (locationA: LocationDetails, locationB: LocationDetails, customRadius?: number) => {
-    setIsLoading(true);
-    const effectiveRadius = customRadius ?? radiusM;
-    try {
-      const res = await fetch('/api/compare', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          loc_a_name: locationA.name,
-          loc_a_lat: locationA.lat,
-          loc_a_lng: locationA.lng,
-          loc_b_name: locationB.name,
-          loc_b_lat: locationB.lat,
-          loc_b_lng: locationB.lng,
-          radius_m: effectiveRadius,
-          load_water_crime: loadWaterCrime
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setSummary(data);
+function difference(rows:ComparisonRow[],a:string,b:string) {
+  for(const row of rows) {
+    const {val_a:x,val_b:y,metric}=row;
+    if(row.comparability!=='comparable' || x==null || y==null || x===y) continue;
+    if(metric==='assessment_category') return 'Extraction classifications differ. '+a+' has '+x+' and '+b+' has '+y+'.';
+    if(typeof x!=='number'||typeof y!=='number') continue;
+    if(metric==='aqi') return 'US AQI was '+x+' in '+a+' and '+y+' in '+b+'.';
+    if(metric==='count_within_radius') {
+      const countNote=(x>y?a:b)+' has '+Math.abs(x-y)+' more mapped '+(Math.abs(x-y)===1?'listing.':'listings.');
+      const near=rows.find(r=>r.metric==='nearest_distance_m' && r.comparability==='comparable');
+      if(near && typeof near.val_a==='number' && typeof near.val_b==='number' &&
+        (near.val_a-near.val_b)*(x-y)>0) {
+        return countNote+' The nearest is '+distance(Math.abs(near.val_a-near.val_b))+' closer in '+(x>y?b:a)+'.';
       }
-    } catch (err) {
-      console.error('Comparison error:', err);
-    } finally {
-      setIsLoading(false);
+      return countNote;
     }
-  };
+    if(Math.round(Math.abs(x-y))>0) return 'The nearest listing is '+distance(Math.abs(x-y))+' closer in '+(x<y?a:b)+'.';
+  }
+}
 
-  const handleLocASelected = (l: LocationDetails) => {
-    setLocA(l);
-    if (locB) {
-      runComparison(l, locB);
-    }
-  };
-
-  const handleLocBSelected = (l: LocationDetails) => {
-    setLocB(l);
-    if (locA) {
-      runComparison(locA, l);
-    }
-  };
-
-  const getComparabilityBadge = (status: string, reason: string | null) => {
-    switch (status) {
-      case 'comparable':
-        return (
-          <span
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full"
-            title="Directly comparable (same source, radius, and query)"
-          >
-            <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-            <span>Comparable</span>
-          </span>
-        );
-      case 'partly_comparable':
-        return (
-          <span
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full"
-            title={reason || 'Partly comparable'}
-          >
-            <AlertTriangle className="w-3 h-3 text-amber-600" />
-            <span>Partly comparable</span>
-          </span>
-        );
-      default:
-        return (
-          <span
-            className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 bg-slate-100 border border-slate-300 px-2 py-0.5 rounded-full"
-            title={reason || 'Not comparable'}
-          >
-            <CircleSlash className="w-3 h-3 text-slate-500" />
-            <span>Not comparable</span>
-          </span>
-        );
-    }
-  };
-
-  return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
-      {/* Header */}
-      <div className="text-center max-w-3xl mx-auto space-y-3">
-        <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-xs font-semibold">
-          <Scale className="w-3.5 h-3.5 text-teal-600" />
-          <span>Side-by-Side Evidence Analysis</span>
-        </div>
-        <h1 className="font-display font-bold text-3xl sm:text-4xl text-navy-900">
-          Compare Two Localities
-        </h1>
-        <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-          LocalLens evaluates both areas against identical criteria. We show concrete differences and data depth — never declaring subjective "winners" or calculating composite scores.
-        </p>
+function Results({data,a,b,priorities}:{data:ComparisonSummary;a:string;b:string;priorities:PriorityKey[]}) {
+  const keys=[...new Set([...priorities,...categories,'water','environment'] as PriorityKey[])];
+  const groups=keys.map(key=>{
+    const rows=data.rows.filter(row=>row.category===key);
+    const count=rows.find(r=>r.metric==='count_within_radius');
+    const nearest=rows.find(r=>r.metric==='nearest_distance_m');
+    const emergency=rows.find(r=>r.metric==='nearest_emergency_m');
+    const main=emergency && (emergency.val_a!=null || emergency.val_b!=null) ? emergency : nearest || rows[0];
+    const title=key==='water'?'Groundwater extraction':key==='environment'?'Air quality':labels[key];
+    return {key,rows,count,main,title,note:difference([count,main].filter((r):r is ComparisonRow=>!!r),a,b)};
+  }).filter(g=>g.rows.length);
+  const highlights=groups.filter(g=>g.note).slice(0,3);
+  return <>
+    <section>
+      <h2 className="section-title mb-3">Key differences</h2>
+      {highlights.length ? <div className="panel grid sm:grid-cols-3 gap-5">
+        {highlights.map(g=><div key={g.key} className="space-y-1"><strong className="text-primary">{g.title}</strong>
+          <p className="leading-relaxed">{g.note}</p></div>)}
+      </div> : <p>There isn’t enough comparable evidence to highlight a difference. Check coverage below.</p>}
+    </section>
+    <section className="space-y-3">
+      <div className="flex justify-between items-baseline flex-wrap gap-1">
+        <h2 className="section-title">Side by side</h2><span className="muted">Straight-line distances · ≥ means at least</span>
       </div>
-
-      {/* Survey Radius Selector */}
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-bold text-navy-900 uppercase tracking-wider">Survey Radius:</span>
-          <span className="text-xs text-slate-500">Evaluates both localities with the exact same straight-line radius</span>
+      <div className="rounded-lg border border-rule bg-white divide-y divide-rule">
+        <div className="grid grid-cols-2 sm:grid-cols-3 p-4 gap-3 font-semibold text-primary bg-navy-50 rounded-t-lg">
+          <span className="hidden sm:block">Category</span><span>{a}</span><span>{b}</span>
         </div>
-        <div className="flex items-center gap-2">
-          {[500, 1000, 1500, 2000, 3000].map((r) => (
-            <button
-              key={r}
-              type="button"
-              onClick={() => {
-                setRadiusM(r);
-                if (locA && locB) {
-                  runComparison(locA, locB, r);
-                }
-              }}
-              className={`px-3 py-1 rounded-full text-xs font-semibold transition-all ${
-                radiusM === r
-                  ? 'bg-teal-700 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              {r >= 1000 ? `${r / 1000} km` : `${r} m`}
-            </button>
-          ))}
-        </div>
+        {groups.map(({key,title,main,count})=>{
+          const max=main.comparability==='comparable' && count?.comparability==='comparable' && typeof count.val_a==='number' && typeof count.val_b==='number'
+            ? Math.max(count.val_a,count.val_b) : 0;
+          const caution=main.comparability!=='comparable'||(count && count.comparability!=='comparable');
+          return <div key={key} className="grid grid-cols-2 sm:grid-cols-3 p-4 gap-3">
+            <h3 className="font-semibold col-span-2 sm:col-span-1">{title}
+              {caution && <span className="block muted font-normal">Limited comparison</span>}</h3>
+            {(['val_a','val_b'] as const).map((side,i)=>{
+              const total=count?.[side], value=main[side];
+              return <div key={side} className="space-y-1 tabular-nums">
+                <span className="sr-only">{i===0?a:b}</span>
+                {count && <p>{total==null?'Count unavailable':total+' mapped'}</p>}
+                {max>0 && typeof total==='number' && <div aria-hidden="true" className="h-1 bg-stone-100 rounded">
+                  <div className={i===0?'bg-primary h-full rounded':'bg-clay h-full rounded'} style={{width:(total/max*100)+'%'}}/>
+                </div>}
+                {main.metric==='aqi'?<p>{value==null?'Unavailable':'US AQI '+value}</p>:
+                  main.metric==='assessment_category'?<p>{value??'Unavailable'}</p>:
+                  <p className="muted">{typeof value==='number'?'Nearest · '+distance(value):total===0?'No mapped listing':'Nearest unavailable'}</p>}
+              </div>;
+            })}
+          </div>;
+        })}
       </div>
+      <p className="muted">More listings do not establish quality. Unmapped places may exist. Emergency access does not establish safety or response times. Check drinking water and daily supply on site.</p>
+      <details className="panel"><summary>Sources, coverage and comparison limits</summary>
+        {data.coverage_differences.map(t=><p key={t}>{t}</p>)}
+        {groups.map(g=><div key={g.key} className="py-2 border-t border-rule">
+          <strong>{g.title}</strong>
+          {[...new Set(g.rows.map(r=>[r.source_a+' / '+r.source_b,r.comparability_reason,r.caveat].filter(Boolean).join(' · ')))]
+            .map(t=><p className="muted" key={t}>{t}</p>)}
+        </div>)}
+      </details>
+    </section>
+  </>;
+}
 
-      {/* Dual Search Selection */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-        {/* Locality A */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-teal-700 uppercase tracking-wider">
-              Locality A (Base)
-            </span>
-            {locA && (
-              <span className="text-[11px] text-slate-500 font-mono">
-                {locA.lat.toFixed(4)}, {locA.lng.toFixed(4)}
-              </span>
-            )}
-          </div>
-          <SearchBar
-            placeholder="Search first locality (e.g. Hyderabad)"
-            initialValue={locA?.formatted_address || ''}
-            onLocationSelected={handleLocASelected}
-          />
-          {locA && (
-            <p className="text-xs text-slate-700 font-semibold mt-1">
-              Selected: {locA.name}
-            </p>
-          )}
-        </div>
+export function ComparePage() {
+  const {search,state}=useLocation();
+  const navigate=useNavigate();
+  const {isAuthenticated}=useAuth();
+  const params=new URLSearchParams(search);
+  const first=useSelector(state?.locationA,params.get('loc1')?.trim()||'');
+  const second=useSelector(state?.locationB,params.get('loc2')?.trim()||'');
+  const a=first.location,b=second.location;
+  const [radius,setRadius]=useState<number>(state?.radius || 1500);
+  const prefs=usePreferences(isAuthenticated,state);
+  const {priorities,profile,distances}=prefs;
+  const [destination,setDestination]=useState<Destination|null>(state?.destination || null);
+  const route=useRoute(a,destination),other=useRoute(b,destination);
+  const [summary,setSummary]=useState<ComparisonSummary|null>(null);
+  const [failed,setFailed]=useState(false);
+  const [attempt,retry]=useState(0);
+  const [saved,setSaved]=useState<string[]>([]);
+  const [saveFailed,setSaveFailed]=useState(false);
+  const same=!!a && !!b && a.lat===b.lat && a.lng===b.lng;
+  useEffect(()=>{
+    setFailed(false);setSummary(null);
+    if(!a||!b||same) return;
+    const controller=new AbortController();
+    const {signal}=controller;
+    api.compare({
+      loc_a_name:a.name,loc_a_lat:a.lat,loc_a_lng:a.lng,loc_a_postal_id:a.approximate_postal?a.place_id:null,
+      loc_b_name:b.name,loc_b_lat:b.lat,loc_b_lng:b.lng,loc_b_postal_id:b.approximate_postal?b.place_id:null,
+      radius_m:radius,priorities:[...categories,'environment','water'],load_water_crime:true,
+    },signal).then(data=>{if(!signal.aborted)setSummary(data);})
+      .catch(()=>{if(!signal.aborted)setFailed(true);});
+    return ()=>controller.abort();
+  },[a,b,same,radius,attempt]);
 
-        {/* Locality B */}
-        <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-teal-700 uppercase tracking-wider">
-              Locality B (Comparison)
-            </span>
-            {locB && (
-              <span className="text-[11px] text-slate-500 font-mono">
-                {locB.lat.toFixed(4)}, {locB.lng.toFixed(4)}
-              </span>
-            )}
-          </div>
-          <SearchBar
-            placeholder="Search second locality (e.g. Nizamabad)"
-            initialValue={locB?.formatted_address || ''}
-            onLocationSelected={handleLocBSelected}
-          />
-          {locB && (
-            <p className="text-xs text-slate-700 font-semibold mt-1">
-              Selected: {locB.name}
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* Loading Indicator */}
-      {isLoading && (
-        <div className="p-12 text-center bg-white rounded-3xl border border-slate-200 shadow-xs space-y-3">
-          <div className="w-8 h-8 border-3 border-teal-600 border-t-transparent rounded-full animate-spin mx-auto" />
-          <h3 className="font-semibold text-sm text-navy-900">
-            Comparing Both Localities in Parallel…
-          </h3>
-          <p className="text-xs text-slate-500">
-            Querying identical {radiusM >= 1000 ? `${radiusM / 1000} km` : `${radiusM} m`} radii from spatial providers and validating comparability rules.
-          </p>
-        </div>
-      )}
-
-      {/* Empty State */}
-      {!isLoading && (!locA || !locB) && (
-        <div className="p-12 text-center bg-white rounded-3xl border border-slate-200 shadow-xs space-y-3">
-          <div className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-500 mx-auto">
-            <ArrowRightLeft className="w-6 h-6" />
-          </div>
-          <h3 className="font-display font-semibold text-base text-slate-800">
-            Select Two Localities to Begin
-          </h3>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Choose both a base area and comparison target (for example, <span className="font-semibold text-slate-700">"Koramangala"</span> vs <span className="font-semibold text-slate-700">"Indiranagar"</span>) to view objective side-by-side differences.
-          </p>
-        </div>
-      )}
-
-      {/* Comparison Results */}
-      {!isLoading && summary && locA && locB && (
-        <div className="space-y-6">
-          {/* Key Differences Callout */}
-          <div className="flex justify-end">
-            <button
-              onClick={() => {
-                const nextVal = !loadWaterCrime;
-                setLoadWaterCrime(nextVal);
-                if (locA && locB) runComparison(locA, locB);
-              }}
-              className="px-3.5 py-1.5 bg-white hover:bg-slate-50 border border-slate-300 rounded-xl text-xs font-semibold text-slate-700 shadow-2xs transition-colors flex items-center gap-1.5"
-            >
-              <span>{loadWaterCrime ? 'Hide Water & Crime Data' : 'Load water & crime for both'}</span>
-            </button>
-          </div>
-
-          {summary.key_differences.length > 0 && (
-            <div className="p-6 bg-teal-50/70 rounded-3xl border border-teal-200/80 space-y-3">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-teal-700" />
-                <h3 className="font-display font-bold text-base text-teal-950">
-                  Key Differences
-                </h3>
-              </div>
-              <ul className="space-y-1.5 text-xs text-slate-700 pl-4 list-disc">
-                {summary.key_differences.map((diff, idx) => (
-                  <li key={idx} className="leading-relaxed">
-                    {diff}
-                  </li>
-                ))}
-              </ul>
-              <p className="text-[11px] text-teal-800 italic pt-1">
-                Notice: These differences reflect mapped proximity in integrated databases. Neither locality is judged as "better".
-              </p>
-            </div>
-          )}
-
-          {/* Side-by-Side Comparison Table */}
-          <div className="bg-white rounded-3xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
-              <div>
-                <h3 className="font-display font-bold text-base text-navy-900">
-                  Side-by-Side Metrics & Comparability
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Identical radius: {radiusM >= 1000 ? `${radiusM / 1000} km` : `${radiusM} m`} straight-line distance
-                </p>
-              </div>
-              <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
-                Enforced comparability rules
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs divide-y divide-slate-200">
-                <thead className="bg-slate-100/70 text-slate-700 font-semibold">
-                  <tr>
-                    <th className="p-4 w-1/4">Metric / Dimension</th>
-                    <th className="p-4 w-1/4 text-teal-900 bg-teal-50/40">
-                      {locA.name}
-                    </th>
-                    <th className="p-4 w-1/4 text-navy-900">
-                      {locB.name}
-                    </th>
-                    <th className="p-4 w-1/4">Comparability & Difference</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {summary.rows.map((row, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50/60 transition-colors">
-                      <td className="p-4 font-semibold text-slate-800 align-top">
-                        {row.label}
-                        {row.caveat && (
-                          <span className="block text-[10px] text-slate-400 font-normal mt-0.5 italic">
-                            {row.caveat}
-                          </span>
-                        )}
-                      </td>
-                      <td className="p-4 text-slate-900 font-bold bg-teal-50/20 align-top">
-                        {row.val_a !== null && row.val_a !== undefined ? (
-                          <span>
-                            {row.val_a} {row.unit || ''}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-normal">No data found</span>
-                        )}
-                      </td>
-                      <td className="p-4 text-slate-900 font-bold align-top">
-                        {row.val_b !== null && row.val_b !== undefined ? (
-                          <span>
-                            {row.val_b} {row.unit || ''}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 font-normal">No data found</span>
-                        )}
-                      </td>
-                      <td className="p-4 align-top space-y-1.5">
-                        <div>{getComparabilityBadge(row.comparability, row.comparability_reason)}</div>
-                        {row.difference_statement && (
-                          <p className="text-[11px] text-slate-600 leading-snug">
-                            {row.difference_statement}
-                          </p>
-                        )}
-                        {row.comparability_reason && row.comparability !== 'comparable' && (
-                          <p className="text-[10px] text-amber-800 italic">
-                            {row.comparability_reason}
-                          </p>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Gaps & Coverage Differences */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* Common Data Gaps */}
-            <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-3">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-amber-600" />
-                <h4 className="font-display font-bold text-sm text-navy-900">
-                  Shared Data Gaps
-                </h4>
-              </div>
-              <ul className="text-xs text-slate-600 space-y-1.5 list-disc pl-4">
-                {summary.data_gaps.map((gap, idx) => (
-                  <li key={idx}>{gap}</li>
-                ))}
-              </ul>
-            </div>
-
-            {/* Coverage Differences */}
-            <div className="bg-white p-5 rounded-3xl border border-slate-200 shadow-xs space-y-3">
-              <div className="flex items-center gap-2">
-                <Layers className="w-4 h-4 text-teal-600" />
-                <h4 className="font-display font-bold text-sm text-navy-900">
-                  Coverage Differences
-                </h4>
-              </div>
-              <ul className="text-xs text-slate-600 space-y-1.5 list-disc pl-4">
-                {summary.coverage_differences.map((diff, idx) => (
-                  <li key={idx}>{diff}</li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        </div>
-      )}
+  function login(){
+    navigate('/login',{state:{from:{pathname:'/compare',state:{locationA:a,locationB:b,priorities,profile,distances,radius,destination}}}});
+  }
+  async function save(place:LocationDetails){
+    if(!isAuthenticated) return login();
+    setSaveFailed(false);
+    try {await savePlace(place,radius);setSaved(ids=>[...ids,place.place_id]);}
+    catch {setSaveFailed(true);}
+  }
+  const commutePanel=a && b && <Commute from={a} second={b} destination={destination} onDestination={setDestination} route={route} other={other}/>;
+  const commuteFirst=priorities.includes('commute');
+  return <div className="decision-page space-y-5">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <h1 className="font-display">Compare neighbourhoods</h1>
+      <Radius radius={radius} onChange={setRadius}/>
+    </header>
+    <div className="grid gap-3 sm:grid-cols-2">
+      {[first,second].map(({location,select,query,edit},i)=><div key={i} className="min-w-0 space-y-1">
+        <span className="eyebrow text-clay">{i===0?'First neighbourhood':'Second neighbourhood'}</span>
+        <SearchBar placeholder={i===0?'First locality or PIN code':'Second locality or PIN code'}
+          initialValue={location?placeLabel(location):isPostalQuery(query)?query:''} onLocationSelected={select} onEdit={edit}/>
+        {location && <p className="muted">{[location.district,location.approximate_postal?'Approximate postal centre':location.provider].filter(Boolean).join(' · ')}</p>}
+      </div>)}
     </div>
-  );
-};
+    <Preferences {...prefs}/>
+    {same?<p role="alert">Choose two different points to compare.</p>:!a||!b?
+      <p className="panel">Choose two localities from the suggestions to compare nearby places, travel and local conditions within the same radius.</p>:
+    <>
+      {commuteFirst && commutePanel}
+      {failed?<p role="alert">Couldn’t load this comparison. <button className="underline" onClick={()=>retry(attempt+1)}>Try again</button></p>:
+        !summary?<div className="skeleton p-4" role="status">Checking both neighbourhoods…</div>:
+        <Results data={summary} a={a.name} b={b.name} priorities={priorities}/>}
+      {!commuteFirst && commutePanel}
+      <div className="flex gap-2 flex-wrap">
+        {[a,b].map(p=><button key={p.place_id} className="quiet" disabled={saved.includes(p.place_id)}
+          onClick={()=>save(p)}>{saved.includes(p.place_id)?'Saved ':'Save '}{p.name}</button>)}
+        <button className="action" onClick={()=>isAuthenticated?navigate('/reports/create',{state:{
+          location:a,comparison:b,priorities,profile,distances,radius}}):login()}><FileText size={16}/>Comparison report</button>
+      </div>
+      {saveFailed && <p role="alert">Could not save. Please retry.</p>}
+    </>}
+  </div>;
+}

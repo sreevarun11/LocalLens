@@ -1,59 +1,46 @@
 import asyncio
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from backend.app.schemas.base import ModuleResult
-from backend.app.schemas.location import PlacesData
-from backend.app.schemas.modules import AirQualityData, WaterQualityData, CrimeData
-from backend.app.providers.places import OverpassPlacesProvider, GooglePlacesProvider, TelanganaPlacesProvider
-from backend.app.providers.environment import OpenMeteoAirQualityProvider, TelanganaWaterQualityProvider
+from backend.app.api.modules import get_environment, get_places, water_provider
 from backend.app.providers.safety import TelanganaSafetyProvider
 from backend.app.evidence.comparison import ComparisonEngine, LocalityComparisonSummary
 from backend.app.evidence.personalization import PriorityKey
 from backend.app.config import settings
+from backend.app.providers.local_search import selected_postal_area
 
 router = APIRouter(prefix="/compare", tags=["Locality Comparison"])
 
-overpass_provider = OverpassPlacesProvider()
-google_places_provider = GooglePlacesProvider()
-telangana_places = TelanganaPlacesProvider()
-open_meteo_provider = OpenMeteoAirQualityProvider()
-water_provider = TelanganaWaterQualityProvider()
 safety_provider = TelanganaSafetyProvider()
 
 class CompareRequest(BaseModel):
+    loc_a_postal_id: str | None = None
+    loc_b_postal_id: str | None = None
     loc_a_name: str
-    loc_a_lat: float
-    loc_a_lng: float
+    loc_a_lat: float = Field(ge=-90, le=90)
+    loc_a_lng: float = Field(ge=-180, le=180)
     loc_b_name: str
-    loc_b_lat: float
-    loc_b_lng: float
+    loc_b_lat: float = Field(ge=-90, le=90)
+    loc_b_lng: float = Field(ge=-180, le=180)
     radius_m: int = Field(default=1500, ge=300, le=5000)
     priorities: list[PriorityKey] | None = None
     load_water_crime: bool = False
 
 @router.post("", response_model=LocalityComparisonSummary)
 async def compare_localities(req: CompareRequest):
-    # Route each locality to local Telangana database if coordinates fall within Telangana
-    if telangana_places.is_point_in_telangana(req.loc_a_lat, req.loc_a_lng) and telangana_places.is_available():
-        task_places_a = telangana_places.get_nearby_places(req.loc_a_lat, req.loc_a_lng, req.radius_m)
-    elif settings.GOOGLE_MAPS_SERVER_KEY:
-        task_places_a = google_places_provider.get_nearby_places(req.loc_a_lat, req.loc_a_lng, req.radius_m)
-    else:
-        task_places_a = overpass_provider.get_nearby_places(req.loc_a_lat, req.loc_a_lng, req.radius_m)
-
-    if telangana_places.is_point_in_telangana(req.loc_b_lat, req.loc_b_lng) and telangana_places.is_available():
-        task_places_b = telangana_places.get_nearby_places(req.loc_b_lat, req.loc_b_lng, req.radius_m)
-    elif settings.GOOGLE_MAPS_SERVER_KEY:
-        task_places_b = google_places_provider.get_nearby_places(req.loc_b_lat, req.loc_b_lng, req.radius_m)
-    else:
-        task_places_b = overpass_provider.get_nearby_places(req.loc_b_lat, req.loc_b_lng, req.radius_m)
-
-    # Parallel fetch for both localities
+    try:
+        a = selected_postal_area(req.loc_a_name, req.loc_a_postal_id, req.loc_a_lat, req.loc_a_lng)
+        b = selected_postal_area(req.loc_b_name, req.loc_b_postal_id, req.loc_b_lat, req.loc_b_lng)
+    except ValueError:
+        raise HTTPException(422, "Please choose a locality again.") from None
+    if a:
+        req.loc_a_name, req.loc_a_lat, req.loc_a_lng = a.name, a.lat, a.lng
+    if b:
+        req.loc_b_name, req.loc_b_lat, req.loc_b_lng = b.name, b.lat, b.lng
     tasks = [
-        task_places_a,
-        task_places_b,
-        open_meteo_provider.get_air_quality(req.loc_a_lat, req.loc_a_lng),
-        open_meteo_provider.get_air_quality(req.loc_b_lat, req.loc_b_lng)
+        get_places(req.loc_a_lat, req.loc_a_lng, req.radius_m, None),
+        get_places(req.loc_b_lat, req.loc_b_lng, req.radius_m, None),
+        get_environment(req.loc_a_lat, req.loc_a_lng),
+        get_environment(req.loc_b_lat, req.loc_b_lng),
     ]
 
     should_load_water_crime = req.load_water_crime or settings.FEATURE_COMPARE_LOAD_ALL
@@ -78,8 +65,8 @@ async def compare_localities(req: CompareRequest):
     crime_b = results[7] if should_load_water_crime and not isinstance(results[7], Exception) else None
 
     summary = ComparisonEngine.compare_localities(
-        loc_a_name=req.loc_a_name,
-        loc_b_name=req.loc_b_name,
+        loc_a_name=f"{a.name} · {a.postal_code}" if a else req.loc_a_name,
+        loc_b_name=f"{b.name} · {b.postal_code}" if b else req.loc_b_name,
         places_a=places_a,
         places_b=places_b,
         env_a=env_a,

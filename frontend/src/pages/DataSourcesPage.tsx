@@ -37,11 +37,11 @@ export const DataSourcesPage: React.FC = () => {
   }, []);
 
   const getStatusBadge = (status: string) => {
-    if (status === 'operational') {
+    if (status === 'configured' || status === 'operational') {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-          <span>Operational</span>
+          <span>{status === 'configured' ? 'Configured' : 'Operational'}</span>
         </span>
       );
     }
@@ -49,7 +49,7 @@ export const DataSourcesPage: React.FC = () => {
       return (
         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-700 border border-slate-300">
           <AlertCircle className="w-3.5 h-3.5 text-slate-500" />
-          <span>Not configured in env</span>
+          <span>Unconfigured</span>
         </span>
       );
     }
@@ -68,13 +68,13 @@ export const DataSourcesPage: React.FC = () => {
         <div>
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-xs font-semibold mb-2">
             <Database className="w-3.5 h-3.5 text-teal-600" />
-            <span>Transparency & Health Status</span>
+            <span>Provider configuration</span>
           </div>
           <h1 className="font-display font-bold text-3xl text-navy-900">
             Integrated Data Sources
           </h1>
           <p className="text-xs sm:text-sm text-slate-600 mt-1 max-w-2xl">
-            LocalLens never fabricates data or uses unverified private simulated datasets. Below is the live health, license, and storage policy for every integrated provider.
+            These entries describe configuration, licences and storage policies. A configured source may be unavailable during an individual search.
           </p>
         </div>
 
@@ -88,9 +88,19 @@ export const DataSourcesPage: React.FC = () => {
         </button>
       </div>
 
+      <section className="border-b border-rule pb-6 space-y-2 text-sm leading-relaxed text-slate-700">
+        <h2 className="font-display text-2xl text-ink">Locality and PIN search</h2>
+        <p>Telangana place names and map points come from{' '}
+          <a className="underline" href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.
+          Indian postal records come from{' '}
+          <a className="underline" href="https://www.geonames.org/export/zip/">GeoNames</a>.
+          A PIN can cover several places. Check the selected point before measuring distances.</p>
+        <p>When the local index has no match, search can use Photon or configured Google Places services.</p>
+      </section>
+
       {lastChecked && (
         <p className="text-xs text-slate-400">
-          Last live check: {lastChecked.toLocaleTimeString()}
+          Configuration last read at {lastChecked.toLocaleTimeString()}
         </p>
       )}
 
@@ -133,7 +143,7 @@ export const DataSourcesPage: React.FC = () => {
 
             <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
               <span className="font-mono text-[11px]">ID: {p.id}</span>
-              <span className="text-teal-700 font-medium">Audited & Verified</span>
+              <span className="text-teal-700 font-medium">Source information</span>
             </div>
           </div>
         ))}

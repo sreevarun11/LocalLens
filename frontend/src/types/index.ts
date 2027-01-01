@@ -86,6 +86,7 @@ export interface CanonicalLocation {
   state?: string | null;
   country?: string | null;
   postal_code?: string | null;
+  approximate_postal?: boolean;
   provider: string;
 }
 
@@ -111,6 +112,10 @@ export interface PlacesData {
   counts_by_category: Record<string, number>;
   radius_m: number;
   cap_reached: boolean;
+  query_completed?: boolean;
+  counts_complete?: boolean;
+  surveyed_categories?: string[];
+  nearest_by_category?: Record<string,number | null>;
   total_found?: number | null;
   displayed_count?: number | null;
 }
@@ -173,6 +178,8 @@ export interface WaterQualityData {
   water_table_post_monsoon_mbgl?: number | null;
   seasonal_water_table_rise_m?: number | null;
   reporting_year?: string | null;
+  category_year?: number | null;
+  district_year?: number | null;
   assessment_methodology?: string | null;
   mandals_summary?: string | null;
   tds_range_mg_l?: string | null;

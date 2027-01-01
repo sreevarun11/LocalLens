@@ -3,6 +3,7 @@ import asyncio
 import os
 import json
 from datetime import datetime
+import tests  # Select isolated settings before importing providers in direct discovery.
 from backend.app.providers.environment import TelanganaWaterQualityProvider, DefaultWaterQualityProvider
 from backend.app.schemas.modules import WaterQualityData
 from backend.app.evidence.builder import EvidenceBuilder

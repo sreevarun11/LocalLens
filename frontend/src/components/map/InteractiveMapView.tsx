@@ -27,13 +27,13 @@ interface InteractiveMapViewProps {
   className?: string;
 }
 
-const CATEGORY_COLORS: Record<CategoryKey, { bg: string; border: string; markerColor: string; label: string }> = {
-  healthcare: { bg: 'bg-rose-500', border: 'border-rose-600', markerColor: '#e11d48', label: 'Healthcare' },
-  education: { bg: 'bg-blue-500', border: 'border-blue-600', markerColor: '#2563eb', label: 'Education' },
-  safety_infrastructure: { bg: 'bg-purple-500', border: 'border-purple-600', markerColor: '#9333ea', label: 'Safety Infra' },
-  daily_life: { bg: 'bg-amber-500', border: 'border-amber-600', markerColor: '#d97706', label: 'Daily Life' },
-  transport: { bg: 'bg-emerald-500', border: 'border-emerald-600', markerColor: '#059669', label: 'Transport' },
-  lifestyle: { bg: 'bg-teal-500', border: 'border-teal-600', markerColor: '#0d9488', label: 'Lifestyle' }
+const CATEGORY_COLORS: Record<CategoryKey, { bg: string; label: string }> = {
+  healthcare: { bg: 'bg-fuchsia-800', label: 'Healthcare' },
+  education: { bg: 'bg-blue-600', label: 'Education' },
+  safety_infrastructure: { bg: 'bg-violet-700', label: 'Safety Infra' },
+  daily_life: { bg: 'bg-clay', label: 'Daily Life' },
+  transport: { bg: 'bg-sky-700', label: 'Transport' },
+  lifestyle: { bg: 'bg-primary', label: 'Lifestyle' }
 };
 
 /**
@@ -93,6 +93,8 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
   const routeDestMarkerRef = useRef<MapLibreMarker | null>(null);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [mapError, setMapError] = useState<string | null>(null);
+  const [tilted, setTilted] = useState(false);
+  const motionDuration = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 750;
   const [activePopupPlace, setActivePopupPlace] = useState<PlaceItem | null>(null);
 
   const styleUrl = import.meta.env.VITE_MAP_STYLE_URL || 'https://tiles.openfreemap.org/styles/liberty';
@@ -119,16 +121,17 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
         attributionControl: false
       });
     } catch (err: any) {
-      console.error('Failed to initialize MapLibre GL:', err);
       setMapError('Unable to initialize WebGL map canvas. Please verify hardware acceleration is enabled.');
       return;
     }
 
     // Add navigation controls (zoom in/out)
-    map.addControl(new NavigationControl({ showCompass: false }), 'top-right');
+    map.addControl(new NavigationControl({ showCompass: true }), 'top-right');
+    map.on('pitchend', () => setTilted(map.getPitch() > 1));
 
     map.on('load', () => {
-      // Add survey radius circle polygon source and layers
+      const tokens = getComputedStyle(document.documentElement);
+      const primary = tokens.getPropertyValue('--primary').trim();
       if (!map.getSource('survey-radius')) {
         map.addSource('survey-radius', {
           type: 'geojson',
@@ -140,7 +143,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
           type: 'fill',
           source: 'survey-radius',
           paint: {
-            'fill-color': '#0f766e',
+            'fill-color': primary,
             'fill-opacity': 0.08
           }
         });
@@ -150,7 +153,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
           type: 'line',
           source: 'survey-radius',
           paint: {
-            'line-color': '#0f766e',
+            'line-color': primary,
             'line-width': 2,
             'line-opacity': 0.65
           }
@@ -178,7 +181,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
             'line-cap': 'round'
           },
           paint: {
-            'line-color': '#0f172a',
+            'line-color': tokens.getPropertyValue('--ink').trim(),
             'line-width': 6,
             'line-opacity': 0.7
           }
@@ -193,7 +196,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
             'line-cap': 'round'
           },
           paint: {
-            'line-color': '#0284c7',
+            'line-color': tokens.getPropertyValue('--route').trim(),
             'line-width': 4,
             'line-opacity': 0.95
           }
@@ -205,13 +208,12 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
 
     map.on('error', (e: { error?: { message?: string } }) => {
       const msg = e.error?.message || '';
-      console.warn('MapLibre error event:', e);
       if (msg.includes('WebGL')) {
         setMapError('WebGL rendering error. Your browser may have disabled hardware acceleration.');
       } else if (msg.includes('Worker failed to load')) {
-        setMapError(`MapLibre Web Worker failed to load: ${msg}`);
+        setMapError('Map rendering could not start. The list of nearby places is still available.');
       } else if (msg.toLowerCase().includes('style') && (msg.includes('fetch') || msg.includes('parse') || msg.includes('Failed'))) {
-        setMapError(`Failed to load map style (${styleUrl}): ${msg}`);
+        setMapError('Map tiles are unavailable. You can still browse the survey below.');
       }
     });
 
@@ -244,7 +246,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
     // Fly to updated coordinates
     map.flyTo({
       center: centerCoords,
-      essential: true
+      duration: motionDuration()
     });
 
     // Update survey radius GeoJSON polygon
@@ -276,6 +278,15 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
       .addTo(map);
   }, [location, radiusM, mapLoaded]);
 
+  const [camera, refreshCamera] = useState(0);
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!mapLoaded || !map) return;
+    const refresh = () => refreshCamera(n => n + 1);
+    map.on('moveend', refresh);
+    return () => { map.off('moveend', refresh); };
+  }, [mapLoaded]);
+
   // Update place markers when places, active categories, or selection changes
   useEffect(() => {
     const map = mapInstanceRef.current;
@@ -285,19 +296,36 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
     markersRef.current.forEach((m) => m.remove());
     markersRef.current = [];
 
-    filteredPlaces.forEach((place) => {
-      if (
-        typeof place.lat !== 'number' ||
-        typeof place.lng !== 'number' ||
-        isNaN(place.lat) ||
-        isNaN(place.lng)
-      ) {
+    // Recalculate screen-space groups after zooming. Leave a selected point independent.
+    const groups = new Map<string, PlaceItem[]>();
+    for (const place of filteredPlaces) {
+      if (!Number.isFinite(place.lat) || !Number.isFinite(place.lng)) continue;
+      const point = map.project([place.lng, place.lat]);
+      const group = filteredPlaces.length > 20 && map.getZoom() < 16 && selectedPlace?.id !== place.id
+        ? Math.floor(point.x / 36) + '/' + Math.floor(point.y / 36)
+        : 'point-' + place.id;
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group)!.push(place);
+    }
+
+    groups.forEach(group => {
+      const place = group[0];
+      if (group.length > 1) {
+        const cluster = document.createElement('button');
+        cluster.type = 'button';
+        cluster.className = 'bg-primary text-white border-2 border-white w-9 h-9 rounded-full font-bold shadow-sm';
+        cluster.textContent = String(group.length);
+        cluster.setAttribute('aria-label', 'Zoom to ' + group.length + ' facilities');
+        cluster.onclick = event => {
+          event.stopPropagation();
+          map.easeTo({center:[place.lng,place.lat], zoom:map.getZoom()+2, duration:motionDuration()});
+        };
+        markersRef.current.push(new MapLibreMarker({element:cluster}).setLngLat([place.lng,place.lat]).addTo(map));
         return;
       }
 
       const isSelected = selectedPlace?.id === place.id;
       const catMeta = CATEGORY_COLORS[place.category];
-      const markerColor = catMeta?.markerColor || '#475569';
 
       const markerEl = document.createElement('button');
       markerEl.type = 'button';
@@ -312,7 +340,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
           ? 'border-slate-900 shadow-md ring-2 ring-teal-400 scale-110'
           : 'border-white shadow-xs'
       }`;
-      pinDot.style.backgroundColor = markerColor;
+      pinDot.classList.add(catMeta?.bg || 'bg-slate-600');
       markerEl.appendChild(pinDot);
 
       markerEl.addEventListener('click', (e) => {
@@ -327,18 +355,18 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
 
       markersRef.current.push(marker);
     });
-  }, [filteredPlaces, selectedPlace?.id, mapLoaded, onSelectPlace]);
+  }, [camera, filteredPlaces, selectedPlace?.id, mapLoaded, onSelectPlace]);
 
   // Pan to externally selected place
   useEffect(() => {
+    setActivePopupPlace(selectedPlace);
     if (selectedPlace) {
-      setActivePopupPlace(selectedPlace);
       const map = mapInstanceRef.current;
       if (map && mapLoaded && typeof selectedPlace.lng === 'number' && typeof selectedPlace.lat === 'number') {
         map.flyTo({
           center: [selectedPlace.lng, selectedPlace.lat],
           zoom: Math.max(map.getZoom(), 14.5),
-          essential: true
+          duration: motionDuration()
         });
       }
     }
@@ -367,7 +395,7 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
         (b, coord) => b.extend(coord as [number, number]),
         new LngLatBounds(routeGeometry[0] as [number, number], routeGeometry[0] as [number, number])
       );
-      map.fitBounds(bounds, { padding: 60, maxZoom: 15 });
+      map.fitBounds(bounds, { padding: 60, maxZoom: 15, duration: motionDuration() });
 
       // Add/update destination marker at the last coordinate
       if (routeDestMarkerRef.current) {
@@ -421,24 +449,26 @@ export const InteractiveMapView: React.FC<InteractiveMapViewProps> = ({
   return (
     <div className={`relative bg-slate-900 rounded-3xl border border-slate-200 overflow-hidden shadow-xs flex flex-col ${className}`}>
       {/* Map Header Status & Mode Info */}
-      <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between pointer-events-none">
-        <div className="pointer-events-auto bg-white/95 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs flex items-center gap-2 text-xs">
-          <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-          <span className="font-bold text-slate-900 truncate max-w-[200px]">
+      <div className="absolute top-3 left-3 right-14 z-20 flex flex-col items-start gap-2 pointer-events-none">
+        <div className="pointer-events-auto max-w-full bg-white/95 backdrop-blur-xs px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs flex items-center gap-2 text-xs">
+          <span className="w-2.5 h-2.5 rounded-full bg-primary" />
+          <span className="font-bold text-slate-900 truncate max-w-[24vw] sm:max-w-[180px]">
             {location.name}
           </span>
           <span className="text-slate-300">|</span>
           <span className="text-slate-600 font-medium">
-            {(radiusM / 1000).toFixed(1)} km Survey Radius
+            {(radiusM / 1000).toFixed(1)} km radius
           </span>
         </div>
 
-        <div className="pointer-events-auto bg-white/95 backdrop-blur-xs px-2.5 py-1.5 rounded-xl border border-slate-200 shadow-xs flex items-center gap-1.5 text-xs text-slate-600">
+        {mapLoaded && <button type="button" aria-pressed={tilted} aria-label="Tilt map"
+          onClick={() => mapInstanceRef.current?.easeTo({pitch: tilted ? 0 : 48, bearing: tilted ? 0 : -15, duration: motionDuration()})}
+          className="pointer-events-auto bg-white text-teal-800 px-3 py-2 rounded-lg border border-stone-200 shadow-xs flex items-center gap-2 text-xs">
           <Layers className="w-3.5 h-3.5 text-teal-600" />
           <span className="font-semibold">
-            OpenFreeMap / OSM
+            {tilted ? 'Flat view' : 'Tilt map'}
           </span>
-        </div>
+        </button>}
       </div>
 
       {/* Map Canvas / Error State */}

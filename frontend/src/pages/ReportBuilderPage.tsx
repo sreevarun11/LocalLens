@@ -16,19 +16,24 @@ import {
 import { SearchBar } from '../components/search/SearchBar';
 import { ReportFeedbackModal } from '../components/reports/ReportFeedbackModal';
 import { useAuth } from '../context/AuthContext';
-import { api } from '../services/api';
-import { LocationDetails, ProfileKey, PriorityKey } from '../types';
+import { api, isPostalQuery } from '../services/api';
+import { useReportPdf } from '../components/reports/useReportPdf';
+import { LocationDetails, ProfileKey, PriorityKey, DistancePreference } from '../types';
+import { DistanceControls } from '../components/personalization/DistanceControls';
 
 export const ReportBuilderPage: React.FC = () => {
   const location = useLocation();
-  const { credits, isAuthenticated, isEmailVerified, verifyEmailSimulate, refreshCredits } = useAuth();
+  const params = new URLSearchParams(location.search);
+  const nameParam = params.get('name') || params.get('q') || '';
+  const { credits, isAuthenticated, isEmailVerified, canSimulateVerification, verifyEmailSimulate, refreshCredits } = useAuth();
 
   // 1. Locality State
   const [selectedLocality, setSelectedLocality] = useState<LocationDetails | null>(null);
 
   // 2. Profile & Priorities State
-  const [profile, setProfile] = useState<ProfileKey>('family');
-  const [priorities, setPriorities] = useState<PriorityKey[]>([
+  const [profile, setProfile] = useState<ProfileKey>(location.state?.profile || 'family');
+  const [distances, setDistances] = useState<DistancePreference[]>(location.state?.distances || []);
+  const [priorities, setPriorities] = useState<PriorityKey[]>(location.state?.priorities || [
     'education',
     'healthcare',
     'transport',
@@ -39,15 +44,15 @@ export const ReportBuilderPage: React.FC = () => {
   const [address, setAddress] = useState('');
   const [floorLevel, setFloorLevel] = useState('');
   const [facing, setFacing] = useState('');
-  const [waterSource, setWaterSource] = useState('Cauvery + Borewell');
-  const [powerBackup, setPowerBackup] = useState('Full Backup');
+  const [waterSource, setWaterSource] = useState('');
+  const [powerBackup, setPowerBackup] = useState('');
   const [rentPrice, setRentPrice] = useState('');
   const [notes, setNotes] = useState('');
   const [showPropertyDetails, setShowPropertyDetails] = useState(false);
 
   // 4. Comparison locality (Optional)
-  const [compareLocality, setCompareLocality] = useState<LocationDetails | null>(null);
-  const [includeComparison, setIncludeComparison] = useState(false);
+  const [compareLocality, setCompareLocality] = useState<LocationDetails | null>(location.state?.comparison || null);
+  const [includeComparison, setIncludeComparison] = useState(Boolean(location.state?.comparison));
 
   // 5. Sections to Include
   const [sections, setSections] = useState<string[]>([
@@ -64,13 +69,10 @@ export const ReportBuilderPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [showFeedbackModal, setShowFeedbackModal] = useState(false);
 
-  const [isDownloading, setIsDownloading] = useState(false);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const { downloadingId, downloadError, handleDownloadPdf, handlePreviewPdf } = useReportPdf();
 
   // Default selection from query params or geocoding
   useEffect(() => {
-    const params = new URLSearchParams(location.search);
-    const nameParam = params.get('name') || params.get('q');
     const latParam = params.get('lat');
     const lngParam = params.get('lng');
     const profileParam = params.get('profile');
@@ -79,6 +81,22 @@ export const ReportBuilderPage: React.FC = () => {
       setProfile(profileParam as ProfileKey);
     }
 
+    const selected = location.state?.location as LocationDetails | undefined;
+    const postal = params.get('postal');
+    if (selected) {
+      setSelectedLocality(selected);
+      return;
+    }
+    if (postal || isPostalQuery(nameParam)) {
+      let cancelled = false;
+      const lookup = postal ? api.getLocationDetails(postal) : api.resolveSearchLink(nameParam);
+      lookup.then(loc => {
+        if (!cancelled) setSelectedLocality(current => current ?? loc);
+      }).catch(() => {
+        if (!cancelled) setError('Please choose the postal locality again.');
+      });
+      return () => { cancelled = true; };
+    }
     if (nameParam && latParam && lngParam) {
       const lat = parseFloat(latParam);
       const lng = parseFloat(lngParam);
@@ -103,32 +121,38 @@ export const ReportBuilderPage: React.FC = () => {
     }
   }, [location.search]);
 
-  const handleDownloadPdf = async (reportId: string, filename?: string) => {
-    setIsDownloading(true);
-    setDownloadError(null);
-    try {
-      await api.downloadReportPdf(reportId, filename);
-    } catch (e: any) {
-      console.error('PDF download error:', e);
-      setDownloadError(e.message || 'Failed to download PDF. Opening in new tab instead...');
-      window.open(api.getPdfUrl(reportId, true), '_blank');
-    } finally {
-      setIsDownloading(false);
-    }
-  };
-
   const handleGenerate = async () => {
     if (!selectedLocality) {
       setError('Please select a target locality before generating report');
       return;
     }
 
+    if (includeComparison && !compareLocality) {
+      setError('Choose the second locality or turn off comparison.');
+      return;
+    }
     setError(null);
     setIsGenerating(true);
 
     try {
+      const hasAnyPropertyField =
+        showPropertyDetails &&
+        Boolean(
+          address.trim() ||
+          floorLevel.trim() ||
+          facing.trim() ||
+          waterSource.trim() ||
+          powerBackup.trim() ||
+          rentPrice.trim() ||
+          notes.trim()
+        );
+
       const payload = {
         locality_name: selectedLocality.name,
+        radius_m: location.state?.radius || 1500,
+        postal_place_id: selectedLocality.approximate_postal ? selectedLocality.place_id : null,
+        exact_location: !selectedLocality.approximate_postal,
+        comparison_postal_place_id: includeComparison && compareLocality?.approximate_postal ? compareLocality.place_id : null,
         lat: selectedLocality.lat,
         lng: selectedLocality.lng,
         comparison_locality_name: includeComparison && compareLocality ? compareLocality.name : null,
@@ -136,16 +160,19 @@ export const ReportBuilderPage: React.FC = () => {
         comparison_lng: includeComparison && compareLocality ? compareLocality.lng : null,
         user_profile: profile,
         user_priorities: priorities,
+        distance_preferences: distances,
         sections_included: sections,
-        property_context: {
-          property_address: address.trim() || null,
-          floor_level: floorLevel.trim() || null,
-          unit_facing: facing.trim() || null,
-          water_source_declared: waterSource,
-          power_backup_declared: powerBackup,
-          rent_or_price: rentPrice.trim() || null,
-          user_notes: notes.trim() || null
-        }
+        property_context: hasAnyPropertyField
+          ? {
+              property_address: address.trim() || null,
+              floor_level: floorLevel.trim() || null,
+              unit_facing: facing.trim() || null,
+              water_source_declared: waterSource.trim() || null,
+              power_backup_declared: powerBackup.trim() || null,
+              rent_or_price: rentPrice.trim() || null,
+              user_notes: notes.trim() || null
+            }
+          : null
       };
 
       const result = await api.generateReport(payload);
@@ -177,11 +204,11 @@ export const ReportBuilderPage: React.FC = () => {
             <ShieldCheck className="w-4 h-4 text-teal-600" />
             <span>Independent Locality Decision Report</span>
           </div>
-          <h1 className="font-display text-2xl font-bold text-navy-900 tracking-tight">
+          <h1 className="font-display text-4xl sm:text-5xl text-ink">
             Decision Report Builder
           </h1>
           <p className="text-xs text-slate-500 mt-1 max-w-xl">
-            Generate an archival, publication-grade PDF report capturing live open-source evidence from OpenStreetMap and atmospheric models at this exact moment.
+            Choose what to include in your PDF. Each section uses available sources, with dates and gaps shown alongside the findings.
           </p>
         </div>
 
@@ -190,7 +217,7 @@ export const ReportBuilderPage: React.FC = () => {
           <div>
             <p className="text-[10px] uppercase font-bold text-slate-400">Your Balance</p>
             <p className="text-xs font-bold text-slate-900">
-              {credits?.credits_remaining ?? 0} Credits
+              {credits?.credits_remaining ?? '—'} Credits
             </p>
           </div>
         </div>
@@ -198,7 +225,7 @@ export const ReportBuilderPage: React.FC = () => {
 
       {/* Success View if Report is Generated */}
       {generatedReport && (
-        <div className="p-6 bg-gradient-to-br from-emerald-50 via-teal-50/40 to-white rounded-3xl border border-teal-300 shadow-sm space-y-5 animate-in fade-in zoom-in-95 duration-200">
+        <div className="p-6 bg-white rounded-3xl border border-teal-300 shadow-sm space-y-5 animate-in fade-in zoom-in-95 duration-200">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="p-2.5 bg-emerald-600 text-white rounded-2xl shadow-xs">
@@ -220,23 +247,22 @@ export const ReportBuilderPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => handleDownloadPdf(generatedReport.id, `LocalLens_Report_${generatedReport.id.slice(0, 8)}.pdf`)}
-                disabled={isDownloading}
+                onClick={() => handleDownloadPdf(generatedReport.id)}
+                disabled={downloadingId === generatedReport.id}
                 className="flex items-center gap-2 px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-4 h-4" />
-                <span>{isDownloading ? 'Downloading...' : 'Download PDF'}</span>
+                <span>{downloadingId === generatedReport.id ? 'Downloading...' : 'Download PDF'}</span>
               </button>
 
-              <a
-                href={api.getPdfUrl(generatedReport.id, true)}
-                target="_blank"
-                rel="noreferrer"
+              <button
+                type="button"
+                onClick={() => handlePreviewPdf(generatedReport.id)}
                 className="flex items-center gap-1.5 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition-colors"
               >
                 <ExternalLink className="w-4 h-4 text-slate-400" />
                 <span>Open in Tab</span>
-              </a>
+              </button>
 
               <Link
                 to={`/verify/${generatedReport.id}`}
@@ -258,7 +284,7 @@ export const ReportBuilderPage: React.FC = () => {
 
           <div className="p-4 bg-white/80 rounded-2xl border border-teal-200/60 text-xs text-slate-600 flex items-center justify-between">
             <span className="font-mono text-[11px] text-slate-500">
-              Integrity Hash: {generatedReport.verification_hash.slice(0, 24)}...
+              Register reference: {generatedReport.verification_hash.slice(0, 24)}...
             </span>
             <button
               onClick={() => setShowFeedbackModal(true)}
@@ -285,12 +311,14 @@ export const ReportBuilderPage: React.FC = () => {
             1. Target Locality
           </label>
           <SearchBar
-            onLocationSelected={(loc) => setSelectedLocality(loc)}
-            initialValue={selectedLocality?.name}
+            onLocationSelected={setSelectedLocality} onEdit={()=>setSelectedLocality(null)}
+            initialValue={selectedLocality?.name || (isPostalQuery(nameParam) ? nameParam : '')}
           />
           {selectedLocality && (
             <p className="text-[11px] text-slate-500">
-              Selected: <span className="font-semibold text-slate-800">{selectedLocality.name}</span> ({selectedLocality.lat.toFixed(4)}, {selectedLocality.lng.toFixed(4)})
+              <span className="font-semibold text-slate-800">{selectedLocality.formatted_address}</span>
+              {' · '}{location.state?.radius || 1500} m radius
+              {selectedLocality.approximate_postal && ' · Approximate postal centre'}
             </p>
           )}
         </div>
@@ -338,6 +366,7 @@ export const ReportBuilderPage: React.FC = () => {
                 { id: 'parks', label: 'Parks & Open Green' },
                 { id: 'lifestyle', label: 'Cafes & Dining' },
                 { id: 'environment', label: 'Air & Environment' },
+                { id: 'water', label: 'Groundwater' },
                 { id: 'safety_infrastructure', label: 'Safety Infrastructure' }
               ].map((cat) => {
                 const isChecked = priorities.includes(cat.id as PriorityKey);
@@ -345,6 +374,7 @@ export const ReportBuilderPage: React.FC = () => {
                   <button
                     key={cat.id}
                     type="button"
+                    aria-pressed={isChecked}
                     onClick={() => {
                       if (isChecked) {
                         setPriorities(priorities.filter((p) => p !== cat.id));
@@ -365,6 +395,7 @@ export const ReportBuilderPage: React.FC = () => {
               })}
             </div>
           </div>
+          <DistanceControls priorities={priorities} value={distances} onChange={setDistances}/>
         </div>
 
         {/* 3. Optional Property Details (Collapsed by default) */}
@@ -452,8 +483,9 @@ export const ReportBuilderPage: React.FC = () => {
                     onChange={(e) => setWaterSource(e.target.value)}
                     className="w-full text-xs p-2.5 rounded-xl border border-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500 bg-white"
                   >
-                    <option value="Cauvery / Municipal piped">Cauvery / Municipal piped</option>
-                    <option value="Cauvery + Borewell">Cauvery + Borewell</option>
+                    <option value="">Select water source (optional)</option>
+                    <option value="Municipal piped">Municipal piped</option>
+                    <option value="Municipal + Borewell">Municipal + Borewell</option>
                     <option value="Borewell only">Borewell only</option>
                     <option value="Tanker dependent">Tanker dependent</option>
                   </select>
@@ -468,6 +500,7 @@ export const ReportBuilderPage: React.FC = () => {
                     onChange={(e) => setPowerBackup(e.target.value)}
                     className="w-full text-xs p-2.5 rounded-xl border border-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500 bg-white"
                   >
+                    <option value="">Select power backup (optional)</option>
                     <option value="Full Backup (incl AC)">Full Backup (incl AC)</option>
                     <option value="Partial (Lights & Fans only)">Partial (Lights & Fans only)</option>
                     <option value="None">None</option>
@@ -528,13 +561,14 @@ export const ReportBuilderPage: React.FC = () => {
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 animate-in fade-in duration-150">
               <span className="text-[11px] text-slate-500 font-semibold block">Select comparison neighborhood:</span>
               <SearchBar
-                onLocationSelected={(loc) => setCompareLocality(loc)}
+                onLocationSelected={setCompareLocality} onEdit={()=>setCompareLocality(null)}
                 initialValue={compareLocality?.name}
                 placeholder="Search second locality to compare..."
               />
               {compareLocality && (
                 <p className="text-[11px] text-slate-600 font-medium">
-                  Comparing with: <b>{compareLocality.name}</b>
+                  Comparing with <b>{compareLocality.formatted_address}</b>
+                  {compareLocality.approximate_postal && ' · Approximate postal centre'}
                 </p>
               )}
             </div>
@@ -582,7 +616,7 @@ export const ReportBuilderPage: React.FC = () => {
             <div className="p-4 bg-slate-50 border border-slate-200 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-bold text-navy-900">Sign in to generate report</p>
-                <p className="text-[11px] text-slate-500">Every new account receives 3 free verified decision report credits.</p>
+                <p className="text-[11px] text-slate-500">Every new account receives 3 free decision report credits.</p>
               </div>
               <Link
                 to="/register"
@@ -591,7 +625,7 @@ export const ReportBuilderPage: React.FC = () => {
                 Create Account (3 Free Credits)
               </Link>
             </div>
-          ) : !isEmailVerified ? (
+          ) : !isEmailVerified && canSimulateVerification ? (
             <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0" />
@@ -609,27 +643,32 @@ export const ReportBuilderPage: React.FC = () => {
                 Simulate Verification
               </button>
             </div>
-          ) : (credits?.credits_remaining ?? 0) <= 0 ? (
+          ) : credits?.credits_remaining == null ? (
+            <div role="status" className="sheet flex flex-wrap items-center justify-between gap-3 p-4 text-sm">
+              <span>Credit balance unavailable.</span>
+              <button type="button" onClick={() => refreshCredits()} className="text-pine font-semibold">Refresh balance</button>
+            </div>
+          ) : credits.credits_remaining <= 0 ? (
             <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-bold text-rose-900">Zero Credits Remaining</p>
                 <p className="text-[11px] text-rose-700">
-                  You have used all 3 free report credits. Purchase additional reports for ₹29 each.
+                  Check current pricing and purchase options before creating another report.
                 </p>
               </div>
-              <button
-                disabled
-                className="px-4 py-2 bg-rose-200 text-rose-700 rounded-xl text-xs font-semibold cursor-not-allowed"
+              <Link
+                to="/payments"
+                className="px-4 py-2 bg-navy-900 hover:bg-navy-800 text-white rounded-xl text-xs font-semibold transition-colors whitespace-nowrap"
               >
-                Purchase Credits (₹29)
-              </button>
+                View credits
+              </Link>
             </div>
           ) : (
             <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
               <div className="text-xs text-slate-500">
                 <span>Cost: <b className="text-navy-900">1 Credit</b></span>
                 <span className="mx-2">·</span>
-                <span>Remaining after generation: <b className="text-teal-700">{(credits?.credits_remaining ?? 0) - 1}</b></span>
+                <span>Remaining after generation: <b className="text-teal-700">{credits.credits_remaining - 1}</b></span>
               </div>
 
               <button

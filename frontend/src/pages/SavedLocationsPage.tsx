@@ -13,11 +13,15 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
 
+import { distance, reopen, type SavedPlace } from '../components/decision/places';
+
 export const SavedLocationsPage: React.FC = () => {
   const navigate = useNavigate();
   const { isAuthenticated, isLoading: authLoading } = useAuth();
 
-  const [locations, setLocations] = useState<any[]>([]);
+  const [locations, setLocations] = useState<(SavedPlace & {created_at:string})[]>([]);
+  const [openError,setOpenError]=useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editLabel, setEditLabel] = useState('');
@@ -38,8 +42,8 @@ export const SavedLocationsPage: React.FC = () => {
   const loadSaved = () => {
     setIsLoading(true);
     api.getSavedLocations()
-      .then((data) => setLocations(data || []))
-      .catch((err) => console.error(err))
+      .then((data) => { setLoadFailed(false); setLocations(data || []); })
+      .catch(() => setLoadFailed(true))
       .finally(() => setIsLoading(false));
   };
 
@@ -82,22 +86,25 @@ export const SavedLocationsPage: React.FC = () => {
     }
   };
 
-  const handleLaunchCompare = () => {
+  const handleLaunchCompare = async () => {
     if (selectedForCompare.length !== 2) return;
     const loc1 = locations.find((l) => l.id === selectedForCompare[0]);
     const loc2 = locations.find((l) => l.id === selectedForCompare[1]);
     if (!loc1 || !loc2) return;
-    navigate(`/compare?loc1=${encodeURIComponent(loc1.locality_name)}&loc2=${encodeURIComponent(loc2.locality_name)}`);
+    try {
+      const [locationA,locationB]=await Promise.all([reopen(loc1),reopen(loc2)]);
+      navigate('/compare',{state:{locationA,locationB,radius:loc1.radius_m}});
+    } catch { setOpenError(true); }
   };
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
-      {/* Header Bar */}
+      {openError && <p role="alert">Unable to reopen this location. Try again.</p>}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200 shadow-xs">
         <div>
           <h1 className="font-display text-2xl font-bold text-navy-900 flex items-center gap-2.5">
             <Bookmark className="w-6 h-6 text-teal-600" />
-            <span>Saved Neighborhoods</span>
+            <span>My Shortlist</span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
             Track neighborhoods of interest, record private notes, and select two to compare side by side.
@@ -136,7 +143,9 @@ export const SavedLocationsPage: React.FC = () => {
       )}
 
       {/* Main List */}
-      {isLoading ? (
+      {loadFailed && !isLoading ? (
+        <p role="alert" className="sheet p-5 text-sm text-slate-700">Couldn’t load your saved locations. <button type="button" className="text-pine font-semibold" onClick={() => window.location.reload()}>Try again</button></p>
+      ) : isLoading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {[1, 2, 3, 4].map((i) => (
             <div key={i} className="h-40 bg-slate-100 rounded-3xl animate-pulse" />
@@ -177,7 +186,7 @@ export const SavedLocationsPage: React.FC = () => {
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-start gap-3">
                     <input
-                      type="checkbox"
+                      type="checkbox" aria-label={'Compare '+item.locality_name}
                       checked={isSelected}
                       onChange={() => toggleSelectForCompare(item.id)}
                       className="mt-1 h-4 w-4 rounded text-teal-600 focus:ring-teal-500 border-slate-300"
@@ -221,7 +230,7 @@ export const SavedLocationsPage: React.FC = () => {
                       <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Label (e.g. Shortlist #1)</label>
                       <input
                         type="text"
-                        value={editLabel}
+                        aria-label="Location label" value={editLabel}
                         onChange={(e) => setEditLabel(e.target.value)}
                         placeholder="Label"
                         className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-500"
@@ -230,7 +239,7 @@ export const SavedLocationsPage: React.FC = () => {
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">Private Notes</label>
                       <textarea
-                        value={editNotes}
+                        aria-label="Private notes" value={editNotes}
                         onChange={(e) => setEditNotes(e.target.value)}
                         placeholder="Add notes about rent quotes, visit dates, etc."
                         rows={2}
@@ -255,6 +264,7 @@ export const SavedLocationsPage: React.FC = () => {
                   </div>
                 ) : (
                   <>
+                    <p className="text-xs font-semibold">Your private notes</p>
                     {item.notes ? (
                       <p className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-slate-100">
                         {item.notes}
@@ -265,17 +275,14 @@ export const SavedLocationsPage: React.FC = () => {
                   </>
                 )}
 
-                <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-[11px]">
-                  <span className="text-slate-400">
-                    Saved on {new Date(item.created_at).toLocaleDateString()}
-                  </span>
-                  <Link
-                    to={`/explore?q=${encodeURIComponent(item.locality_name)}`}
-                    className="font-semibold text-teal-700 hover:text-teal-900 flex items-center gap-1"
-                  >
-                    <span>Re-explore</span>
-                    <ArrowRight className="w-3 h-3" />
-                  </Link>
+                <p className="text-xs text-slate-600">{distance(item.radius_m)} radius · {item.visit_checks.length} visit {item.visit_checks.length===1?'check':'checks'} complete</p>
+                <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-rule text-xs">
+                  <span className="text-slate-600 mr-auto">Saved on {new Date(item.created_at).toLocaleDateString()}</span>
+                  {item.report_ids?.map((id,i)=><Link key={id} to={'/reports/'+id} className="underline">Report {i+1}</Link>)}
+                  <button className="quiet" onClick={async()=>{
+                    try {navigate('/explore',{state:{location:await reopen(item),radius:item.radius_m}});}
+                    catch {setOpenError(true);}
+                  }}>Reopen <ArrowRight size={14}/></button>
                 </div>
               </div>
             );

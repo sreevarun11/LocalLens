@@ -1,11 +1,12 @@
 import unittest
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app, requires_live_provider
 
 class TestSlice2(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
 
+    @requires_live_provider
     def test_environment_module(self):
         # Koramangala
         resp = self.client.get("/api/modules/environment?lat=12.9352&lng=77.6245")
@@ -21,6 +22,7 @@ class TestSlice2(unittest.TestCase):
         lim_text = " ".join(data["limitations"])
         self.assertIn("Modeled estimate", lim_text)
 
+    @requires_live_provider
     def test_places_sorting_and_schema(self):
         resp = self.client.get("/api/modules/places?lat=12.9352&lng=77.6245&radius_m=1000")
         self.assertEqual(resp.status_code, 200)
@@ -48,6 +50,7 @@ class TestSlice2(unittest.TestCase):
         lim_text = " ".join(data["limitations"])
         self.assertIn("does not imply that an area is safe", lim_text)
 
+    @requires_live_provider
     def test_demo_localities_resolution(self):
         # Test autocomplete returns valid place_id for demo localities
         for demo in ["Koramangala", "Indiranagar", "Chandapura"]:

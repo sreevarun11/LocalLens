@@ -1,8 +1,10 @@
 import unittest
 import uuid
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
+from backend.app.config import settings
 from backend.app.db.repository import Repository
 from backend.app.auth.tokens import create_access_token, decode_access_token
 
@@ -15,35 +17,49 @@ class TestSlice6AccountsAndCredits(unittest.TestCase):
         self.test_name = "Alex Johnson"
 
     def test_user_registration_and_credits_lifecycle(self):
-        # 1. Register new user
-        reg_resp = client.post("/api/auth/register", json={
+        # 1. Default behavior (EMAIL_VERIFICATION_ENABLED=False): auto-verified on registration to avoid production deadlock
+        reg_auto = client.post("/api/auth/register", json={
             "email": self.test_email,
             "password": self.test_password,
             "display_name": self.test_name
         })
-        self.assertEqual(reg_resp.status_code, 200)
-        data = reg_resp.json()
-        token = data["access_token"]
-        user = data["user"]
-        self.assertEqual(user["email"], self.test_email)
-        self.assertFalse(user["is_email_verified"])
+        self.assertEqual(reg_auto.status_code, 200)
+        auto_data = reg_auto.json()
+        self.assertTrue(auto_data["user"]["is_email_verified"])
+        auto_creds = client.get("/api/credits", headers={"Authorization": f"Bearer {auto_data['access_token']}"})
+        self.assertEqual(auto_creds.status_code, 200)
+        self.assertEqual(auto_creds.json()["credits_remaining"], 3)
+        self.assertTrue(auto_creds.json()["can_generate_report"])
 
-        headers = {"Authorization": f"Bearer {token}"}
+        # 2. Gated verification mode (EMAIL_VERIFICATION_ENABLED=True): requires verification to unlock 3 credits
+        gated_email = f"gated_{uuid.uuid4().hex[:8]}@example.com"
+        with patch.object(settings, "EMAIL_VERIFICATION_ENABLED", True):
+            reg_resp = client.post("/api/auth/register", json={
+                "email": gated_email,
+                "password": self.test_password,
+                "display_name": self.test_name
+            })
+            self.assertEqual(reg_resp.status_code, 200)
+            data = reg_resp.json()
+            token = data["access_token"]
+            user = data["user"]
+            self.assertEqual(user["email"], gated_email)
+            self.assertFalse(user["is_email_verified"])
 
-        # 2. Check credits before verification -> must be 0
-        creds_resp = client.get("/api/credits", headers=headers)
-        self.assertEqual(creds_resp.status_code, 200)
-        creds = creds_resp.json()
-        self.assertEqual(creds["credits_remaining"], 0)
-        self.assertFalse(creds["can_generate_report"])
+            headers = {"Authorization": f"Bearer {token}"}
 
-        # 3. Simulate email verification -> must award 3 credits
-        verify_resp = client.post("/api/auth/verify-email-simulate", headers=headers)
-        self.assertEqual(verify_resp.status_code, 200)
-        verified_data = verify_resp.json()
-        self.assertTrue(verified_data["user"]["is_email_verified"])
-        self.assertEqual(verified_data["credits"]["credits_remaining"], 3)
-        self.assertTrue(verified_data["credits"]["can_generate_report"])
+            creds_resp = client.get("/api/credits", headers=headers)
+            self.assertEqual(creds_resp.status_code, 200)
+            creds = creds_resp.json()
+            self.assertEqual(creds["credits_remaining"], 0)
+            self.assertFalse(creds["can_generate_report"])
+
+            verify_resp = client.post("/api/auth/verify-email-simulate", headers=headers)
+            self.assertEqual(verify_resp.status_code, 200)
+            verified_data = verify_resp.json()
+            self.assertTrue(verified_data["user"]["is_email_verified"])
+            self.assertEqual(verified_data["credits"]["credits_remaining"], 3)
+            self.assertTrue(verified_data["credits"]["can_generate_report"])
 
     def test_login_flow(self):
         # Create user directly

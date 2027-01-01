@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app, requires_live_provider
 from backend.app.providers.environment import (
     OpenMeteoAirQualityProvider,
     OpenAQAirQualityProvider,
@@ -31,6 +31,7 @@ class TestEnvironmentStage1(unittest.TestCase):
         self.assertEqual(WMO_WEATHER_CODES.get(61), "Slight rain")
         self.assertEqual(WMO_WEATHER_CODES.get(95), "Thunderstorm")
 
+    @requires_live_provider
     def test_open_meteo_live_weather_and_air_quality(self):
         """Verifies live Open-Meteo endpoint returns both weather and air quality for Telangana coordinates."""
         # Charminar, Hyderabad

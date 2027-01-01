@@ -1,9 +1,11 @@
 import os
 import unittest
 import uuid
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import REPORTS_DIR, app
+from backend.app.config import settings
 from backend.app.db.repository import Repository
 from backend.app.auth.tokens import create_access_token
 from backend.app.reports.pdf_generator import generate_report_pdf
@@ -19,7 +21,7 @@ class TestSlice7Reports(unittest.TestCase):
         self.headers = {"Authorization": f"Bearer {self.token}"}
 
     def test_pdf_generation_direct(self):
-        out_path = os.path.join("data", "reports", f"test_{uuid.uuid4().hex[:6]}.pdf")
+        out_path = os.path.join(REPORTS_DIR, f"test_{uuid.uuid4().hex[:6]}.pdf")
         res = generate_report_pdf(
             output_path=out_path,
             report_id="rep-unit-test-1",
@@ -35,18 +37,28 @@ class TestSlice7Reports(unittest.TestCase):
         self.assertTrue(os.path.getsize(res) > 1000)
 
     def test_report_generation_requires_verified_email(self):
-        # Create unverified user
+        # Create legacy unverified user (0 initial credits)
         unverified_email = f"unverified_{uuid.uuid4().hex[:8]}@example.com"
         unverified_user = Repository.create_user(unverified_email, self.test_password, is_email_verified=False)
         unverified_token = create_access_token(unverified_user["id"], unverified_email, False)
 
-        resp = client.post("/api/reports/generate", headers={"Authorization": f"Bearer {unverified_token}"}, json={
+        # When EMAIL_VERIFICATION_ENABLED is True, unverified user must be blocked with 403
+        with patch.object(settings, "EMAIL_VERIFICATION_ENABLED", True):
+            resp = client.post("/api/reports/generate", headers={"Authorization": f"Bearer {unverified_token}"}, json={
+                "locality_name": "Indiranagar, Bengaluru",
+                "lat": 12.9784,
+                "lng": 77.6408
+            })
+            self.assertEqual(resp.status_code, 403)
+            self.assertIn("Email verification required", resp.json()["error"]["message"])
+
+        # When EMAIL_VERIFICATION_ENABLED is False (no SMTP provider), legacy unverified users are not deadlocked
+        resp_unblocked = client.post("/api/reports/generate", headers={"Authorization": f"Bearer {unverified_token}"}, json={
             "locality_name": "Indiranagar, Bengaluru",
             "lat": 12.9784,
             "lng": 77.6408
         })
-        self.assertEqual(resp.status_code, 403)
-        self.assertIn("Email verification required", resp.json()["error"]["message"])
+        self.assertEqual(resp_unblocked.status_code, 200)
 
     def test_report_generation_lifecycle_and_credit_deduction(self):
         # User starts with 3 credits
@@ -83,7 +95,7 @@ class TestSlice7Reports(unittest.TestCase):
         self.assertEqual(updated_credits["credits_used"], 1)
 
         # 3. Download generated PDF
-        pdf_resp = client.get(f"/api/reports/{report_id}/pdf")
+        pdf_resp = client.get(f"/api/reports/{report_id}/pdf", headers=self.headers)
         self.assertEqual(pdf_resp.status_code, 200)
         self.assertEqual(pdf_resp.headers["content-type"], "application/pdf")
         self.assertTrue(len(pdf_resp.content) > 1000)
