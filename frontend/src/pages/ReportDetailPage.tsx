@@ -11,6 +11,8 @@ import {
   Loader2
 } from 'lucide-react';
 import { api } from '../services/api';
+import type { LocationDetails } from '../types';
+import { useReportPdf } from '../components/reports/useReportPdf';
 
 export const ReportDetailPage: React.FC = () => {
   const { id, reportId } = useParams<{ id?: string; reportId?: string }>();
@@ -18,7 +20,7 @@ export const ReportDetailPage: React.FC = () => {
   const navigate = useNavigate();
   const [report, setReport] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const [isDownloading, setIsDownloading] = useState(false);
+  const { downloadingId, downloadError, handleDownloadPdf, handlePreviewPdf } = useReportPdf();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -29,18 +31,6 @@ export const ReportDetailPage: React.FC = () => {
       .catch((err) => setError(err.message || 'Report not found'))
       .finally(() => setIsLoading(false));
   }, [targetId]);
-
-  const handleDownload = async () => {
-    if (!report) return;
-    setIsDownloading(true);
-    try {
-      await api.downloadReportPdf(report.id, `${report.title.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`);
-    } catch {
-      window.open(api.getPdfUrl(report.id, true), '_blank');
-    } finally {
-      setIsDownloading(false);
-    }
-  };
 
   if (isLoading) {
     return (
@@ -69,6 +59,10 @@ export const ReportDetailPage: React.FC = () => {
     );
   }
 
+  // The display title combines a name and PIN. Searching that string again
+  // can move the map to a different settlement or lose the postal qualifier.
+  const postal: LocationDetails | undefined = report.snapshot?.aggregated_metrics?.pdf_context?.postal_context?.primary;
+  const indexed = postal && /^(?:pin|post)_/.test(postal.place_id);
   return (
     <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
       {/* Top Navigation */}
@@ -82,13 +76,14 @@ export const ReportDetailPage: React.FC = () => {
         </Link>
       </div>
 
+      {downloadError && <p role="alert" className="text-sm text-rose-700">{downloadError}</p>}
       {/* Main Report Card */}
       <div className="bg-white p-6 sm:p-8 rounded-3xl border border-slate-200 shadow-xs space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-100 pb-5">
           <div>
             <div className="flex items-center gap-2">
               <span className="text-[10px] font-bold uppercase tracking-wider text-teal-800 bg-teal-50 px-2.5 py-0.5 rounded-full border border-teal-100">
-                Verified Decision Report
+                Registered decision report
               </span>
               <span className="text-[11px] text-slate-400 font-mono">
                 {report.id}
@@ -111,23 +106,22 @@ export const ReportDetailPage: React.FC = () => {
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              onClick={handleDownload}
-              disabled={isDownloading}
+              onClick={() => handleDownloadPdf(report.id, report.title)}
+              disabled={downloadingId === report.id}
               className="flex items-center gap-2 px-4 py-2.5 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs cursor-pointer disabled:opacity-50"
             >
               <Download className="w-4 h-4" />
-              <span>{isDownloading ? 'Downloading...' : 'Download PDF'}</span>
+              <span>{downloadingId === report.id ? 'Downloading...' : 'Download PDF'}</span>
             </button>
 
-            <a
-              href={api.getPdfUrl(report.id, true)}
-              target="_blank"
-              rel="noreferrer"
+            <button
+              type="button"
+              onClick={() => handlePreviewPdf(report.id)}
               className="flex items-center gap-1.5 px-3.5 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 rounded-xl text-xs font-semibold transition-colors"
             >
               <ExternalLink className="w-4 h-4" />
               <span>Open in Tab</span>
-            </a>
+            </button>
 
             <Link
               to={`/verify/${report.id}`}
@@ -135,7 +129,7 @@ export const ReportDetailPage: React.FC = () => {
               className="flex items-center gap-1.5 px-3.5 py-2.5 bg-white border border-teal-200 hover:bg-teal-50 text-teal-800 rounded-xl text-xs font-semibold transition-colors"
             >
               <ShieldCheck className="w-4 h-4 text-teal-600" />
-              <span>Verify Integrity</span>
+              <span>Check report</span>
             </Link>
           </div>
         </div>
@@ -157,12 +151,14 @@ export const ReportDetailPage: React.FC = () => {
 
           <div className="p-4 bg-teal-50/50 rounded-2xl border border-teal-200 space-y-2">
             <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
-              Cryptographic Integrity
+              Report registration
             </span>
             <div className="space-y-1 font-mono text-[11px] text-teal-950">
-              <p className="break-all"><strong>Digest:</strong> {report.verification_hash}</p>
+              <p className="break-all"><strong>Register reference:</strong> {report.verification_hash}</p>
               <p className="font-sans text-teal-800 text-[11px]">
-                Certified by LocalLens Independent Public Register. Unmodified since generation.
+                {report.snapshot?.aggregated_metrics?.pdf_sha256
+                  ? 'Open the register to check a PDF against the original file digest.'
+                  : 'Legacy registration. No original file digest is available.'}
               </p>
             </div>
           </div>
@@ -172,7 +168,8 @@ export const ReportDetailPage: React.FC = () => {
         <div className="pt-2 flex justify-between items-center text-xs">
           <span className="text-slate-500">Need updated live data?</span>
           <Link
-            to={`/explore?q=${encodeURIComponent(report.locality_name)}`}
+            to={`/explore?q=${encodeURIComponent(postal?.postal_code || report.locality_name)}`}
+            state={indexed ? { location: postal } : undefined}
             className="font-bold text-teal-700 hover:underline inline-flex items-center gap-1"
           >
             <span>Re-explore {report.locality_name} live</span>

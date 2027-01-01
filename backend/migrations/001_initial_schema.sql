@@ -1,6 +1,6 @@
 -- ====================================================================
 -- LocalLens PostgreSQL Migration 001: Initial Production Schema
--- Compatible with Supabase PostgreSQL and standard PostgreSQL 14+
+-- Compatible with Neon Serverless PostgreSQL and standard PostgreSQL 14+
 -- ====================================================================
 
 -- 1. Users / Accounts

@@ -1,6 +1,7 @@
+import { AccountFrame } from '../components/common/AccountFrame';
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { KeyRound, ShieldCheck, ArrowLeft, CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
+import { ShieldCheck, ArrowLeft, CheckCircle2, AlertCircle, ArrowRight } from 'lucide-react';
 import { api } from '../services/api';
 
 export const ForgotPasswordPage: React.FC = () => {
@@ -33,23 +34,11 @@ export const ForgotPasswordPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-[80vh] flex flex-col justify-center py-12 sm:px-6 lg:px-8">
-      <div className="sm:mx-auto sm:w-full sm:max-w-md text-center space-y-2">
-        <div className="w-12 h-12 rounded-2xl bg-teal-50 border border-teal-200 text-teal-600 mx-auto flex items-center justify-center">
-          <KeyRound className="w-6 h-6" />
-        </div>
-        <h2 className="font-display text-2xl font-bold text-navy-900">
-          Account Password Recovery
-        </h2>
-        <p className="text-xs text-slate-500 max-w-sm mx-auto">
-          Use one of your 10 single-use recovery codes generated at registration to reset your account password.
-        </p>
-      </div>
-
-      <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="bg-white py-8 px-6 sm:px-10 rounded-3xl border border-slate-200 shadow-xs space-y-5">
+    <AccountFrame title="Reset your password"
+      description="Use an unused recovery code from the set you saved when you joined."
+      caption={<>A way back to<br/><em>your saved places.</em></>}>
           {message ? (
-            <div className="text-center space-y-4 py-2">
+            <div role="status" className="text-center space-y-4 py-2">
               <div className="w-12 h-12 bg-emerald-50 rounded-full flex items-center justify-center mx-auto text-emerald-600">
                 <CheckCircle2 className="w-6 h-6" />
               </div>
@@ -70,7 +59,7 @@ export const ForgotPasswordPage: React.FC = () => {
               {error && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-                  <span>{error}</span>
+                  <span role="alert">{error}</span>
                 </div>
               )}
 
@@ -82,38 +71,38 @@ export const ForgotPasswordPage: React.FC = () => {
               </div>
 
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
+                <label htmlFor="recovery-username" className="text-xs font-bold text-slate-700 block mb-1">
                   Account Username
                 </label>
-                <input
+                <input id="recovery-username" autoComplete="username"
                   type="text"
                   required
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="e.g. sreecharan"
+                  placeholder="Your username"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-900 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/10"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
+                <label htmlFor="recovery-code" className="text-xs font-bold text-slate-700 block mb-1">
                   Single-Use Recovery Code
                 </label>
-                <input
+                <input id="recovery-code" autoComplete="one-time-code"
                   type="text"
                   required
                   value={recoveryCode}
                   onChange={(e) => setRecoveryCode(e.target.value.toUpperCase())}
-                  placeholder="e.g. LL-8B2F-9A1C"
+                  placeholder="Enter a recovery code"
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs text-slate-900 outline-none focus:border-teal-500 focus:ring-2 focus:ring-teal-500/10 font-mono tracking-wider"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">
+                <label htmlFor="replacement-password" className="text-xs font-bold text-slate-700 block mb-1">
                   New Password
                 </label>
-                <input
+                <input id="replacement-password" autoComplete="new-password"
                   type="password"
                   required
                   minLength={10}
@@ -127,9 +116,9 @@ export const ForgotPasswordPage: React.FC = () => {
               <button
                 type="submit"
                 disabled={isSubmitting}
-                className="w-full py-2.5 bg-navy-900 hover:bg-navy-800 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer shadow-xs disabled:opacity-50"
+                className="action w-full disabled:opacity-50"
               >
-                {isSubmitting ? 'Resetting Password...' : 'Reset Password with Recovery Code'}
+                {isSubmitting ? 'Resetting Password...' : 'Reset password'}
               </button>
 
               <div className="text-center pt-2">
@@ -143,8 +132,6 @@ export const ForgotPasswordPage: React.FC = () => {
               </div>
             </form>
           )}
-        </div>
-      </div>
-    </div>
+    </AccountFrame>
   );
 };

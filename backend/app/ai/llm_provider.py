@@ -1,9 +1,11 @@
+import asyncio
 import json
 import logging
 from typing import Any
 from backend.app.config import settings
 
 logger = logging.getLogger(__name__)
+GEMINI_TIMEOUT_SECONDS = 10.0
 
 SYSTEM_PROMPT = """You are the LocalLens Evidence Synthesis Engine.
 Your task is to synthesize structured evidence facts for a neighborhood into a coherent, priority-ordered JSON summary.
@@ -11,7 +13,7 @@ Your task is to synthesize structured evidence facts for a neighborhood into a c
 CRITICAL RULES:
 1. Output ONLY valid JSON matching this schema:
 {
-  "headline": "<1-sentence summary of evidence depth>",
+  "headline": "Available Evidence Summary",
   "sections": [
     {
       "priority": "<priority_name>",
@@ -45,35 +47,45 @@ CRITICAL RULES:
 class LLMService:
     def __init__(self):
         self.provider = settings.LLM_PROVIDER
-        self.model_name = settings.LLM_MODEL
+        self.model_name = settings.GEMINI_MODEL if self.provider == "gemini" else settings.LLM_MODEL
         self.gemini_key = settings.GEMINI_API_KEY
         self.anthropic_key = settings.ANTHROPIC_API_KEY
+
+    def configured(self) -> bool:
+        return settings.FEATURE_AI and bool(self.gemini_key if self.provider == "gemini" else self.anthropic_key)
 
     async def generate_summary(self, user_prompt: str) -> dict[str, Any] | None:
         if not settings.FEATURE_AI:
             logger.info("FEATURE_AI is disabled. Returning None to trigger fallback.")
             return None
 
-        # 1. Try Gemini
+        # 1. Try Gemini via google-genai SDK with strict 10s timeout
         if self.provider == "gemini" and self.gemini_key:
             try:
-                import google.generativeai as genai
-                genai.configure(api_key=self.gemini_key)
-                model = genai.GenerativeModel(
-                    model_name=self.model_name,
-                    system_instruction=SYSTEM_PROMPT
+                from google import genai
+                from google.genai import types
+
+                client = genai.Client(
+                    api_key=self.gemini_key,
+                    http_options=types.HttpOptions(timeout=int(GEMINI_TIMEOUT_SECONDS * 1000))
                 )
-                response = model.generate_content(
-                    user_prompt,
-                    generation_config=genai.types.GenerationConfig(
-                        temperature=0.1,
-                        response_mime_type="application/json"
-                    )
+                config = types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.1,
+                    response_mime_type="application/json"
+                )
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=self.model_name,
+                        contents=user_prompt,
+                        config=config
+                    ),
+                    timeout=GEMINI_TIMEOUT_SECONDS
                 )
                 if response and response.text:
                     return json.loads(response.text)
-            except Exception as e:
-                logger.error(f"Gemini generation error: {e}")
+            except Exception:
+                logger.warning("Gemini generation failed.")
                 return None
 
         # 2. Try Anthropic if configured
@@ -96,8 +108,8 @@ class LLMService:
                     if resp.status_code == 200:
                         content_block = resp.json().get("content", [])[0]
                         return json.loads(content_block.get("text", "{}"))
-            except Exception as e:
-                logger.error(f"Anthropic generation error: {e}")
+            except Exception:
+                logger.warning("Anthropic generation failed.")
                 return None
 
         return None

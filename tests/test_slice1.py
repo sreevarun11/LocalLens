@@ -1,7 +1,7 @@
 import unittest
 import asyncio
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app, requires_live_provider
 from backend.app.utils.geo import haversine_distance_m
 
 class TestSlice1(unittest.TestCase):
@@ -28,6 +28,7 @@ class TestSlice1(unittest.TestCase):
         self.assertIn("water_cgwb", provider_ids)
         self.assertIn("crime_ncrb", provider_ids)
 
+    @requires_live_provider
     def test_autocomplete_endpoint(self):
         resp = self.client.get("/api/location/autocomplete?query=Koramangala")
         self.assertEqual(resp.status_code, 200)
@@ -37,6 +38,7 @@ class TestSlice1(unittest.TestCase):
             self.assertIn("place_id", data[0])
             self.assertIn("description", data[0])
 
+    @requires_live_provider
     def test_reverse_geocode_endpoint(self):
         resp = self.client.get("/api/location/reverse?lat=12.9352&lng=77.6245")
         self.assertEqual(resp.status_code, 200)

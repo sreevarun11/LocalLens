@@ -3,6 +3,7 @@ import json
 import hmac
 import hashlib
 import time
+import uuid
 from backend.app.config import settings
 
 def _b64encode(data: bytes) -> str:
@@ -17,6 +18,7 @@ def create_access_token(user_id: str, username_or_email: str = "", is_email_veri
     header = {"alg": "HS256", "typ": "JWT"}
     payload = {
         "sub": user_id,
+        "jti": uuid.uuid4().hex,
         "username": username_or_email,
         "email": username_or_email if "@" in username_or_email else None,
         "is_admin": is_admin,

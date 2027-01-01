@@ -2,7 +2,7 @@ import unittest
 from datetime import datetime
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.schemas.base import EvidenceItem, EvidenceEntity, EvidenceGap, DataSourceInfo
 from backend.app.ai.input_sanitizer import sanitize_evidence_for_llm
 from backend.app.ai.claim_validator import ClaimValidator

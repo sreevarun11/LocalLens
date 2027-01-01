@@ -1,11 +1,13 @@
 import React, { useState, useEffect } from 'react';
+import type { DistancePreference } from '../types';
+import { DistanceControls } from '../components/personalization/DistanceControls';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
 import { User, ShieldCheck, Mail, Sliders, CheckCircle2, AlertTriangle, RefreshCw } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
 export const ProfilePage: React.FC = () => {
-  const { user, token, verifyEmailSimulate } = useAuth();
+  const { user, token, canSimulateVerification, verifyEmailSimulate } = useAuth();
   const [saving, setSaving] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -13,14 +15,14 @@ export const ProfilePage: React.FC = () => {
   // Preference state
   const [defaultProfile, setDefaultProfile] = useState('family');
   const [priorities, setPriorities] = useState<string[]>(['education', 'healthcare', 'transport', 'daily_life']);
-
+  const [distances, setDistances] = useState<DistancePreference[]>([]);
   const availableProfiles = [
     { id: 'family', label: 'Family with Children', desc: 'Focuses on schools, parks, healthcare, daily essentials' },
     { id: 'student', label: 'Student / Young Professional', desc: 'Focuses on transit, cafes, walkability, essentials' },
     { id: 'commuter', label: 'Daily Commuter', desc: 'Focuses on metro/bus transit, highway connectivity' },
     { id: 'home_buyer', label: 'Home Buyer / Long-term Resident', desc: 'Focuses on water reliability, environment, safety' },
     { id: 'elderly', label: 'Elderly Household', desc: 'Focuses on hospitals, quiet parks, flat terrain, clinics' },
-    { id: 'general', label: 'General Relocation', desc: 'Balanced assessment across all available categories' }
+    { id: 'relocation', label: 'General Relocation', desc: 'Balanced assessment across all available categories' }
   ];
 
   const availablePriorities = [
@@ -29,9 +31,10 @@ export const ProfilePage: React.FC = () => {
     { id: 'transport', label: 'Public Transit & Commute' },
     { id: 'daily_life', label: 'Groceries & Daily Essentials' },
     { id: 'parks', label: 'Parks & Green Spaces' },
-    { id: 'environment', label: 'Air Quality & Greenery' },
-    { id: 'water', label: 'Water Sources & Flooding' },
-    { id: 'safety', label: 'Safety Infrastructure & Lighting' }
+    { id: 'lifestyle', label: 'Lifestyle & Cafes' },
+    { id: 'environment', label: 'Air quality & weather' },
+    { id: 'water', label: 'Groundwater resources' },
+    { id: 'safety_infrastructure', label: 'Emergency facilities' }
   ];
 
   useEffect(() => {
@@ -44,8 +47,15 @@ export const ProfilePage: React.FC = () => {
     try {
       const data = await api.getPreferences();
       if (data) {
-        if (data.default_profile) setDefaultProfile(data.default_profile);
-        if (Array.isArray(data.default_priorities)) setPriorities(data.default_priorities);
+        if (data.default_profile) {
+          setDefaultProfile(data.default_profile === 'general' ? 'relocation' : data.default_profile);
+        }
+        if (Array.isArray(data.distance_preferences)) setDistances(data.distance_preferences);
+        if (Array.isArray(data.default_priorities)) {
+          setPriorities(
+            data.default_priorities.map((p: string) => (p === 'safety' ? 'safety_infrastructure' : p))
+          );
+        }
       }
     } catch (err: any) {
       console.warn('Could not load preferences:', err);
@@ -64,7 +74,7 @@ export const ProfilePage: React.FC = () => {
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
-      await api.updatePreferences(defaultProfile, priorities, []);
+      await api.updatePreferences(defaultProfile, priorities, distances);
       setSuccessMsg('Default evaluation preferences updated successfully.');
       setTimeout(() => setSuccessMsg(null), 4000);
     } catch (err: any) {
@@ -163,12 +173,14 @@ export const ProfilePage: React.FC = () => {
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded text-xs font-medium">
                       Unverified
                     </span>
-                    <button
-                      onClick={handleSimulateVerification}
-                      className="block text-xs text-teal-700 hover:text-teal-800 hover:underline font-medium"
-                    >
-                      Verify Now (Simulated)
-                    </button>
+                    {canSimulateVerification && (
+                      <button
+                        onClick={handleSimulateVerification}
+                        className="block text-xs text-teal-700 hover:text-teal-800 hover:underline font-medium"
+                      >
+                        Verify Now (Simulated)
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -229,6 +241,7 @@ export const ProfilePage: React.FC = () => {
                       <button
                         key={p.id}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => togglePriority(p.id)}
                         className={`text-left p-2.5 rounded-lg border text-xs transition-all ${
                           active
@@ -242,7 +255,7 @@ export const ProfilePage: React.FC = () => {
                   })}
                 </div>
               </div>
-
+              <DistanceControls priorities={priorities} value={distances} onChange={setDistances} />
               <div className="pt-4 border-t border-slate-100 flex items-center justify-end gap-3">
                 <button
                   type="submit"

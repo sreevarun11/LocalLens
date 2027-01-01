@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Search, MapPin, Navigation, Loader2, X, AlertCircle } from 'lucide-react';
-import { api } from '../../services/api';
+import { api, isPostalQuery } from '../../services/api';
 import { AutocompletePrediction, LocationDetails } from '../../types';
 
 interface SearchBarProps {
   onLocationSelected: (location: LocationDetails) => void;
+  onEdit?: () => void;
   placeholder?: string;
   initialValue?: string;
   className?: string;
@@ -13,11 +14,13 @@ interface SearchBarProps {
 
 export const SearchBar: React.FC<SearchBarProps> = ({
   onLocationSelected,
+  onEdit,
   placeholder = 'Search a locality, landmark or PIN code…',
   initialValue = '',
   className = '',
   autoFocus = false,
 }) => {
+  const listId = React.useId();
   const [query, setQuery] = useState(initialValue);
   const [predictions, setPredictions] = useState<AutocompletePrediction[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -26,10 +29,32 @@ export const SearchBar: React.FC<SearchBarProps> = ({
   const [geoError, setGeoError] = useState<string | null>(null);
   const [isLocating, setIsLocating] = useState(false);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const [searchText, setSearchText] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current++; }, []);
+  const changeQuery = (value: string, search = false) => {
+    setQuery(value);
+    setSearchText(search ? value : '');
+    setIsLoading(false);
+    ++revision.current;
+    setFeedback('');
+    setIsLocating(false);
+    setPredictions([]);
+    setIsOpen(false);
+    setActiveIndex(-1);
+    setGeoError(null);
+  };
   const sessionTokenRef = useRef<string>(Math.random().toString(36).substring(2, 15));
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // Sync external initialValue changes (e.g. URL param preload)
+  useEffect(() => {
+    // Clearing the parent selection while editing must not erase the search in progress.
+    if (onEdit && !initialValue && searchText) return;
+    changeQuery(initialValue, isPostalQuery(initialValue));
+  }, [initialValue]);
 
   // Close dropdown on outside click
   useEffect(() => {
@@ -42,56 +67,58 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // Debounced search logic (350ms)
   useEffect(() => {
-    if (query.trim().length < 2) {
-      setPredictions([]);
-      setIsOpen(false);
-      setIsLoading(false);
+    const term = searchText.trim();
+    if (/^\d+$/.test(term) && !/^[1-9]\d{5}$/.test(term)) {
+      setFeedback('Enter a six-digit Indian PIN code.');
       return;
     }
-
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    abortControllerRef.current = new AbortController();
-
+    if (term.length < 2) return;
+    const current = revision.current;
+    const controller = new AbortController();
     setIsLoading(true);
     const timeoutId = setTimeout(async () => {
       try {
-        const results = await api.getAutocomplete(
-          query,
-          sessionTokenRef.current,
-          abortControllerRef.current?.signal
-        );
+        const results = await api.getAutocomplete(searchText, sessionTokenRef.current, controller.signal);
+        if (controller.signal.aborted || current !== revision.current) return;
         setPredictions(results);
-        setIsOpen(results.length > 0);
-        setActiveIndex(-1);
-      } catch (err) {
-        console.error('Error in search debounce:', err);
+        setIsOpen(results.length > 0 && document.activeElement === inputRef.current);
+        if (results.length > 1 && isPostalQuery(term)) {
+          setFeedback('This PIN covers several localities. Choose one from the list.');
+        }
+        if (!results.length) setFeedback('No matching places. Check the spelling or try a nearby locality.');
+      } catch (error) {
+        if (controller.signal.aborted || current !== revision.current) return;
+        setFeedback(error instanceof Error && (error.message === 'timeout' || error.name === 'TimeoutError')
+          ? 'Search timed out. Try again in a moment.'
+          : 'Search service unavailable. Check your connection or try again later.');
       } finally {
-        setIsLoading(false);
+        if (!controller.signal.aborted && current === revision.current) setIsLoading(false);
       }
     }, 350);
-
-    return () => clearTimeout(timeoutId);
-  }, [query]);
+    return () => {
+      clearTimeout(timeoutId);
+      controller.abort();
+    };
+  }, [searchText]);
 
   const handleSelectPrediction = async (pred: AutocompletePrediction) => {
-    setQuery(pred.description);
+    changeQuery(pred.description);
+    const current = revision.current;
     setIsOpen(false);
     setIsLoading(true);
     setGeoError(null);
 
     try {
       const details = await api.getLocationDetails(pred.place_id, sessionTokenRef.current);
+      if (current !== revision.current) return;
       // Reset session token after successful selection
       sessionTokenRef.current = Math.random().toString(36).substring(2, 15);
       onLocationSelected(details);
     } catch (err: any) {
-      setGeoError('Could not load details for this location. Please try another.');
+      if (current === revision.current) setGeoError('Could not load details for this location. Please try another.');
     } finally {
-      setIsLoading(false);
+      if (current === revision.current) setIsLoading(false);
     }
   };
 
@@ -109,6 +136,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       return;
     }
 
+    changeQuery(query);
+    const current = revision.current;
     setIsLocating(true);
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
@@ -116,16 +145,18 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           const lat = pos.coords.latitude;
           const lng = pos.coords.longitude;
           const details = await api.reverseGeocode(lat, lng);
-          setQuery(details.formatted_address || details.name);
+          if (current !== revision.current) return;
+          changeQuery(details.formatted_address || details.name);
           setGeoError(null);
           onLocationSelected(details);
         } catch (err) {
-          setGeoError('Unable to identify your locality from current coordinates. Search for a location manually instead.');
+          if (current === revision.current) setGeoError('Unable to identify your locality from current coordinates. Search for a location manually instead.');
         } finally {
           setIsLocating(false);
         }
       },
       (err) => {
+        if (current !== revision.current) return;
         setIsLocating(false);
         if (err.code === err.PERMISSION_DENIED) {
           setGeoError('Location access was denied. Search for a location manually instead.');
@@ -146,9 +177,14 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     inputRef.current?.focus();
   };
 
+  useEffect(() => {
+    if (isOpen && activeIndex >= 0) document.getElementById(`${listId}-${activeIndex}`)?.scrollIntoView({ block: 'nearest' });
+  }, [isOpen, activeIndex, listId]);
+
   // Keyboard navigation for ARIA combobox
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (!isOpen || predictions.length === 0) return;
+    if (predictions.length && e.key === 'ArrowDown') setIsOpen(true);
+    if (!predictions.length || (!isOpen && e.key !== 'ArrowDown')) return;
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -158,17 +194,11 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       setActiveIndex((prev) => (prev > 0 ? prev - 1 : predictions.length - 1));
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      if (activeIndex >= 0 && activeIndex < predictions.length) {
-        handleSelectPrediction(predictions[activeIndex]);
-      }
+      if (activeIndex < 0 && predictions.length > 1 && isPostalQuery(query)) return;
+      handleSelectPrediction(predictions[activeIndex >= 0 ? activeIndex : 0]);
     } else if (e.key === 'Escape') {
       setIsOpen(false);
     }
-  };
-
-  const handleDemoSelect = (demoText: string) => {
-    setQuery(demoText);
-    inputRef.current?.focus();
   };
 
   return (
@@ -186,18 +216,20 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         <input
           ref={inputRef}
           type="text"
-          role="combobox"
+          role="combobox" autoComplete="off" maxLength={100} aria-busy={isLoading}
           aria-expanded={isOpen}
           aria-autocomplete="list"
-          aria-controls="location-results"
-          aria-activedescendant={activeIndex >= 0 ? `loc-result-${activeIndex}` : undefined}
+          aria-label={placeholder}
+          aria-controls={listId}
+          aria-activedescendant={isOpen && activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined}
           autoFocus={autoFocus}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { changeQuery(e.target.value, true); onEdit?.(); }}
           onFocus={() => predictions.length > 0 && setIsOpen(true)}
+          onBlur={() => setIsOpen(false)}
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
-          className="w-full pl-12 pr-28 py-3.5 bg-white text-slate-900 placeholder-slate-400 text-base rounded-2xl border border-slate-300 shadow-sm focus:border-teal-500 focus:ring-4 focus:ring-teal-500/10 outline-none transition-all"
+          className="w-full pl-12 pr-20 sm:pr-28 py-3.5 bg-white text-slate-900 placeholder-slate-400 text-base rounded-2xl border border-slate-300 shadow-sm focus:border-teal-500 focus:ring-4 focus:ring-teal-500/10 outline-none transition-all"
         />
 
         {/* Clear and GPS buttons */}
@@ -205,9 +237,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           {query && (
             <button
               onClick={() => {
-                setQuery('');
-                setPredictions([]);
-                setIsOpen(false);
+                changeQuery('');
+                onEdit?.();
               }}
               className="p-1.5 text-slate-400 hover:text-slate-600 rounded-lg"
               title="Clear search"
@@ -234,7 +265,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         </div>
       </div>
 
-      {/* Geolocation feedback / error */}
+      <div role="status" aria-live="polite" className="text-xs text-slate-600">
+        {isLoading ? <span className="sr-only">Searching…</span> : feedback ? <p className="pt-2">{feedback}</p>
+          : isOpen ? <span className="sr-only">{predictions.length} suggestions. Use arrow keys to choose.</span> : null}
+      </div>
       {geoError && (
         <div className="mt-2 p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 shadow-xs">
           <div className="flex items-center gap-2">
@@ -254,34 +288,35 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       {/* Autocomplete Dropdown */}
       {isOpen && predictions.length > 0 && (
         <ul
-          id="location-results"
+          id={listId}
           role="listbox"
-          className="absolute z-50 left-0 right-0 mt-2 bg-white rounded-2xl border border-slate-200 shadow-xl overflow-hidden divide-y divide-slate-100 animate-in fade-in-50 duration-150"
+          className="absolute z-50 left-0 right-0 mt-2 bg-white rounded-2xl border border-slate-200 shadow-xl max-h-72 overflow-y-auto divide-y divide-slate-100 animate-in fade-in-50 duration-150"
         >
           {predictions.map((pred, idx) => (
             <li
               key={pred.place_id}
-              id={`loc-result-${idx}`}
+              id={`${listId}-${idx}`}
               role="option"
               aria-selected={idx === activeIndex}
+              onPointerDown={event => event.preventDefault()}
               onClick={() => handleSelectPrediction(pred)}
               onMouseEnter={() => setActiveIndex(idx)}
-              className={`p-3.5 flex items-start gap-3 cursor-pointer transition-colors ${
+              className={`p-3.5 grid grid-cols-[1rem_minmax(0,1fr)] sm:grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 cursor-pointer transition-colors ${
                 idx === activeIndex ? 'bg-teal-50/80 text-teal-950' : 'hover:bg-slate-50 text-slate-800'
               }`}
             >
               <MapPin className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
               <div className="flex-1 min-w-0">
-                <p className="text-sm font-semibold truncate text-slate-900">
+                <p className="text-sm font-semibold break-words text-slate-900">
                   {pred.main_text}
                 </p>
                 {pred.secondary_text && (
-                  <p className="text-xs text-slate-500 truncate mt-0.5">
+                  <p className="text-xs text-slate-600 break-words mt-0.5">
                     {pred.secondary_text}
                   </p>
                 )}
               </div>
-              <span className="text-[10px] text-slate-400 bg-slate-100 px-2 py-0.5 rounded-full shrink-0">
+              <span className="col-start-2 sm:col-start-3 text-[10px] text-slate-600 sm:text-right sm:max-w-36 leading-4">
                 {pred.provider}
               </span>
             </li>
@@ -289,31 +324,6 @@ export const SearchBar: React.FC<SearchBarProps> = ({
         </ul>
       )}
 
-      {/* Demo Search Chips (Live resolution only, never hardcoded coordinates) */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-        <span className="font-medium text-slate-400">Demo localities:</span>
-        <button
-          type="button"
-          onClick={() => handleDemoSelect('Hyderabad')}
-          className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-700 transition-colors font-medium shadow-2xs"
-        >
-          Hyderabad
-        </button>
-        <button
-          type="button"
-          onClick={() => handleDemoSelect('Nizamabad')}
-          className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-700 transition-colors font-medium shadow-2xs"
-        >
-          Nizamabad
-        </button>
-        <button
-          type="button"
-          onClick={() => handleDemoSelect('Mancherial')}
-          className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-slate-700 transition-colors font-medium shadow-2xs"
-        >
-          Mancherial
-        </button>
-      </div>
     </div>
   );
 };

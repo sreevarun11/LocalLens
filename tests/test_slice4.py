@@ -1,6 +1,6 @@
 import unittest
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app
 from backend.app.schemas.base import ModuleResult, Coverage, DataSourceInfo
 from backend.app.schemas.location import PlaceItem, PlacesData
 from backend.app.evidence.comparison import ComparisonEngine

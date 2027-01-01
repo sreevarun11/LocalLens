@@ -21,7 +21,7 @@ export const EnvironmentCard: React.FC<EnvironmentCardProps> = ({
     return (
       <div className="p-4 bg-white rounded-2xl border border-slate-200 flex items-center justify-between">
         <div className="flex items-center gap-2.5">
-          <div className="p-2 bg-emerald-50 text-emerald-700 rounded-xl">
+          <div className="p-2 bg-navy-50 text-primary rounded-xl">
             <Wind className="w-4 h-4" />
           </div>
           <div>
@@ -86,7 +86,7 @@ export const EnvironmentCard: React.FC<EnvironmentCardProps> = ({
               </h4>
               <p className="text-[11px] text-slate-500">
                 {isModeled
-                  ? 'Copernicus CAMS European atmospheric reanalysis'
+                  ? 'Copernicus CAMS atmospheric model'
                   : `Ground station: ${data?.station_name || 'Nearest station'}`}
               </p>
             </div>
@@ -162,7 +162,7 @@ export const EnvironmentCard: React.FC<EnvironmentCardProps> = ({
           </div>
           <p className="leading-relaxed">
             {isModeled
-              ? 'Measurement is based on an 11 km regional atmospheric model grid. It may not represent conditions or microclimates at the exact property.'
+              ? `Regional model grid${data?.model_grid_resolution_km ? ` (~${data.model_grid_resolution_km} km)` : ''}. Conditions at the property may differ.`
               : `Station is ${data?.station_distance_m ? `${(data.station_distance_m / 1000).toFixed(1)} km away` : 'at a distance'}. Microclimates may vary.`}
           </p>
         </div>

@@ -3,10 +3,11 @@ import uuid
 import hmac
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch, MagicMock
+import sqlite3
+from unittest.mock import patch
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.config import settings
 from backend.app.db.repository import Repository
 from backend.app.db.local_db import get_connection
@@ -358,24 +359,19 @@ class TestPaymentVerification(unittest.TestCase):
 
         initial_credits = Repository.get_credits(self.user_a["id"])["credits_remaining"]
 
-        # Simulate exception during the credit grant execution inside the transaction
-        original_get_conn = get_connection
-        def _failing_connection():
-            conn = original_get_conn()
-            original_cursor = conn.cursor
-            def _failing_cursor():
-                cur = original_cursor()
-                original_execute = cur.execute
-                def _execute_hook(query, params=None):
-                    if "UPDATE report_credits" in query:
-                        raise RuntimeError("Simulated database failure during credit update")
-                    return original_execute(query, params)
-                cur.execute = _execute_hook
-                return cur
-            conn.cursor = _failing_cursor
-            return conn
+        # Fail the credit UPDATE after the real payment UPDATE on this connection.
+        conn = get_connection()
+        self.assertIsInstance(conn, sqlite3.Connection)
+        denied = []
 
-        with patch("backend.app.db.repository.get_connection", side_effect=_failing_connection):
+        def authorize(action, table, column, database, source):
+            if action == sqlite3.SQLITE_UPDATE and table == "report_credits":
+                denied.append(table)
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        with patch("backend.app.db.repository.get_connection", return_value=conn):
             success, message = Repository.verify_and_complete_payment(
                 razorpay_order_id=order_id,
                 razorpay_payment_id=payment_id,
@@ -384,7 +380,8 @@ class TestPaymentVerification(unittest.TestCase):
                 expected_amount_paise=2900
             )
             self.assertFalse(success)
-            self.assertIn("Simulated database failure", message)
+            self.assertTrue(denied)
+            self.assertIn("Database transaction failed", message)
 
         # Verify that rollback restored order status to 'created'
         order = Repository.get_payment_by_order_id(order_id)

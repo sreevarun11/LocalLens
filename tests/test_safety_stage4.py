@@ -3,7 +3,7 @@ import unittest
 import asyncio
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import REPORTS_DIR, app
 from backend.app.schemas.modules import SafetyAndCrimeData, SafetyFacility, EmergencyContact, JurisdictionInfo
 from backend.app.providers.safety import TelanganaSafetyProvider, VERIFIED_EMERGENCY_CONTACTS
 from backend.app.evidence.builder import EvidenceBuilder
@@ -192,7 +192,7 @@ class TestSafetyStage4(unittest.TestCase):
 
     # 14. PDF reports preserve safety limitations and do not create unsupported claims
     def test_14_pdf_report_incorporates_safety_evidence(self):
-        output_dir = os.path.join("backend", "data", "reports")
+        output_dir = REPORTS_DIR
         os.makedirs(output_dir, exist_ok=True)
         test_pdf_path = os.path.join(output_dir, "test_safety_report.pdf")
 

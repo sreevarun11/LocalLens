@@ -18,7 +18,7 @@ When a user requests a generated Neighborhood Intelligence Report, the backend f
 | **Environmental Data** | Open-Meteo Air Quality | Commercial tier | $0.0000 | ₹0.00 | Within baseline commercial limits |
 | **AI Synthesis** | Gemini 1.5/2.5 Flash | Input: $0.075 / 1M tokens; Output: $0.30 / 1M tokens | $0.0002 | ₹0.02 | ~1,200 input tokens (~$0.00009) + ~400 output tokens (~$0.00012) |
 | **PDF Generation** | ReportLab / WeasyPrint | In-process Python engine | — | ₹0.05 | Serverless/container CPU allocation (~1.2s execution) |
-| **Document Storage** | Supabase Storage (Private) | $0.021 / GB-month | $0.00001 | ₹0.001 | ~350 KB compressed PDF |
+| **Document Storage** | Private Cloud Object Storage | $0.021 / GB-month | $0.00001 | ₹0.001 | ~350 KB compressed PDF |
 | **Total Marginal Cost** | | | | **₹0.75** | |
 | **Net Contribution** | | **₹29.00 – ₹0.75** | | **₹28.25** | **~97.4% Gross Margin** |
 

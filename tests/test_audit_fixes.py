@@ -2,7 +2,7 @@ import unittest
 import os
 import uuid
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app
 from backend.app.db.repository import Repository
 from backend.app.config import settings
 
@@ -11,8 +11,8 @@ class TestAuditFixes(unittest.TestCase):
     def setUpClass(cls):
         cls.client = TestClient(app)
 
-    def test_01_admin_elevation_and_analytics_authorization(self):
-        """Verify that registering with username 'sreevarun' automatically grants admin rights and grants access to /api/admin/analytics."""
+    def test_01_admin_provisioning_and_analytics_authorization(self):
+        """Only deliberately provisioned administrators can read analytics."""
         # 1. Create a regular non-admin user
         reg_username = f"reg_user_{uuid.uuid4().hex[:6]}"
         reg_user = Repository.create_user(
@@ -40,29 +40,15 @@ class TestAuditFixes(unittest.TestCase):
         )
         self.assertEqual(admin_res_forbidden.status_code, 403)
 
-        # 2. Register or fetch admin user 'sreevarun'
-        admin_username = "sreevarun"
-        # Check if already exists or create
-        existing_admin = Repository.get_user_by_id("some-dummy")
-        admin_user = Repository.create_user(
-            username=admin_username,
-            password="AdminStrongPassword123!",
-            display_name="Maheshwaram Sree Varun",
-            is_email_verified=True,
-            is_admin=False  # Should be automatically elevated because username == sreevarun
-        )
-        if admin_user is None:
-            # Already created in a prior run; authenticate
-            admin_auth = Repository.authenticate_user(admin_username, "AdminStrongPassword123!")
-            self.assertIsNotNone(admin_auth)
-            self.assertTrue(admin_auth["is_admin"])
-        else:
-            self.assertTrue(admin_user["is_admin"], "User 'sreevarun' must be automatically elevated to admin")
-
-        # Login as admin user
+        admin_username = settings.ADMIN_USERNAME
+        refused = self.client.post("/api/auth/register", json={
+            "username": admin_username, "password": uuid.uuid4().hex,
+        })
+        self.assertEqual(refused.status_code, 400)
+        admin_user = Repository.provision_admin_user(admin_username, settings.ADMIN_PASSWORD)
+        self.assertTrue(admin_user["is_admin"])
         admin_login = self.client.post("/api/auth/login", json={
-            "username": admin_username,
-            "password": "AdminStrongPassword123!"
+            "username": admin_username, "password": settings.ADMIN_PASSWORD,
         })
         self.assertEqual(admin_login.status_code, 200)
         admin_token = admin_login.json()["access_token"]
@@ -87,15 +73,19 @@ class TestAuditFixes(unittest.TestCase):
         self.assertIn("recent_payments", data["payments"])
         self.assertIsInstance(data["payments"]["recent_payments"], list)
 
-    def test_02_searchbar_demo_localities(self):
-        """Verify SearchBar.tsx demo localities are strictly Telangana cities: Hyderabad, Nizamabad, and Mancherial."""
+    def test_02_searchbar_real_localities(self):
+        """Former shortcuts remain searchable without embedded locality choices."""
         searchbar_path = os.path.join("frontend", "src", "components", "search", "SearchBar.tsx")
         with open(searchbar_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        self.assertIn("handleDemoSelect('Hyderabad')", content)
-        self.assertIn("handleDemoSelect('Nizamabad')", content)
-        self.assertIn("handleDemoSelect('Mancherial')", content)
+        self.assertNotIn("handleDemoSelect", content)
+        self.assertIn("api.getAutocomplete(", content)
+        for city in ("Hyderabad", "Nizamabad", "Mancherial"):
+            with self.subTest(city=city):
+                response = self.client.get("/api/location/autocomplete", params={"query": city})
+                self.assertEqual(response.status_code, 200)
+                self.assertIn(city, [item["main_text"] for item in response.json()])
 
         # Ensure legacy Bengaluru demo localities were removed from SearchBar demo chips
         self.assertNotIn("Koramangala, Bengaluru", content)
@@ -120,22 +110,29 @@ class TestAuditFixes(unittest.TestCase):
         self.assertNotIn("1,500m", content)
         self.assertNotIn("1500m.", content)
 
-        # Dynamic radius expressions must be present
-        self.assertIn("placesResult?.coverage?.radius_m || surveyRadius", content)
+        # The shared radius selector now feeds the survey, map and report.
+        self.assertIn("<Radius radius={surveyRadius} onChange={setSurveyRadius}", content)
+        self.assertIn("location={selectedLocation} radius={surveyRadius}", content)
+        self.assertIn("api.getPlaces(lat,lng,radius,", content)
+        self.assertIn("api.getCrime(lat,lng,radius,", content)
+        self.assertIn("const options={location,profile,priorities,distances,radius}", content)
 
     def test_04_compare_page_dynamic_radius_and_placeholders(self):
-        """Verify ComparePage.tsx has dynamic radius and Telangana locality placeholders."""
+        """The two labelled locality or PIN searches share the selected survey radius."""
         compare_path = os.path.join("frontend", "src", "pages", "ComparePage.tsx")
         with open(compare_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        self.assertIn("Search first locality (e.g. Hyderabad)", content)
-        self.assertIn("Search second locality (e.g. Nizamabad)", content)
+        self.assertIn("First locality or PIN code", content)
+        self.assertIn("Second locality or PIN code", content)
         self.assertNotIn("Search first locality (e.g. Koramangala)", content)
         self.assertNotIn("Search second locality (e.g. Indiranagar)", content)
 
-        # Dynamic comparison table radius
-        self.assertIn("radiusM >= 1000", content)
+        self.assertIn("<Radius radius={radius} onChange={setRadius}", content)
+        self.assertIn("radius_m:radius", content)
+        self.assertIn("comparison:b,priorities,profile,distances,radius", content)
+        with open("frontend/src/components/decision/Preferences.tsx", encoding="utf-8") as controls:
+            self.assertIn("distance(n)", controls.read())
         self.assertNotIn("Identical radius: 1500m straight-line distance", content)
 
     def test_05_footer_attribution(self):

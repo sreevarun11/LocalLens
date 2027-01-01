@@ -4,7 +4,7 @@ import hmac
 import hashlib
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.config import settings
 from backend.app.db.local_db import get_connection, verify_password
 from backend.app.db.repository import Repository
@@ -316,24 +316,14 @@ class TestFinalMasterFullSuite(unittest.TestCase):
         data = resp.json()
         self.assertIn("providers", data)
 
+        # This endpoint describes configuration. It does not send live probes.
         providers = {p["id"]: p for p in data["providers"]}
-        self.assertIn("maplibre_openfreemap", providers)
-        self.assertEqual(providers["maplibre_openfreemap"]["status"], "operational")
-
-        self.assertIn("osrm_routing", providers)
-        self.assertEqual(providers["osrm_routing"]["status"], "operational")
-
-        self.assertIn("open_meteo", providers)
-        self.assertEqual(providers["open_meteo"]["status"], "operational")
-
-        self.assertIn("telangana_spatial_db", providers)
-        self.assertEqual(providers["telangana_spatial_db"]["status"], "operational")
-
-        self.assertIn("water_cgwb", providers)
-        self.assertEqual(providers["water_cgwb"]["status"], "operational")
-
-        self.assertIn("safety_telangana", providers)
-        self.assertEqual(providers["safety_telangana"]["status"], "operational")
+        for provider_id in ("maplibre_openfreemap", "osrm_routing", "open_meteo",
+                            "telangana_spatial_db", "water_cgwb", "safety_telangana"):
+            with self.subTest(provider=provider_id):
+                self.assertIn(provider_id, providers)
+                self.assertTrue(providers[provider_id]["configured"])
+                self.assertEqual(providers[provider_id]["status"], "configured")
 
         # Google Maps must not be required
         self.assertIn("google_maps", providers)

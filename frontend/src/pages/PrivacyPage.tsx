@@ -24,7 +24,7 @@ export const PrivacyPage: React.FC = () => {
             LocalLens is designed with privacy-by-design principles. We collect only the information strictly necessary to provide neighborhood intelligence reports:
           </p>
           <ul className="list-disc pl-5 space-y-1">
-            <li><strong>Account Data:</strong> Email address and encrypted password credentials (via secure PBKDF2 with unique salts).</li>
+            <li><strong>Account Data:</strong> Username, optional email address and a salted password hash. New passwords use Argon2id. Older accounts may still use PBKDF2.</li>
             <li><strong>Exploration Preferences:</strong> Saved locality bookmarks, recent search history, and user-specified household profiles.</li>
             <li><strong>User Context:</strong> Optional user-supplied property attributes provided during report creation.</li>
           </ul>

@@ -1,10 +1,14 @@
+from contextlib import asynccontextmanager
 import logging
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from backend.app.config import settings
-from backend.app.db.local_db import init_db
-from backend.app.api.health import router as health_router
+from backend.app.db.local_db import check_postgres_schema, get_database_mode, init_db
+from backend.app.db.repository import Repository
+from backend.app.api.health import router as health_router, health_check
 from backend.app.api.location import router as location_router
 from backend.app.api.modules import router as modules_router
 from backend.app.api.insights import router as insights_router
@@ -22,17 +26,42 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 )
 logger = logging.getLogger("locallens")
+# Provider URLs can contain coordinates, lookup text or access parameters.
+for library in ("httpx", "httpcore", "google_genai"):
+    logging.getLogger(library).setLevel(logging.WARNING)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings.validate_production()
+    try:
+        postgres = get_database_mode() == "postgresql"
+        if postgres:
+            check_postgres_schema()
+        else:
+            init_db()
+        if settings.BOOTSTRAP_ADMIN or (not postgres and settings.ADMIN_PASSWORD):
+            admin = Repository.provision_admin_user(settings.ADMIN_USERNAME, settings.ADMIN_PASSWORD)
+            if not admin:
+                raise RuntimeError("Administrator provisioning failed.")
+    except Exception:
+        if settings.ENVIRONMENT == "production":
+            raise RuntimeError("Database readiness or administrator provisioning failed.") from None
+        logger.error("Database readiness or administrator provisioning failed. Check local configuration.")
+    yield
+
 
 app = FastAPI(
     title=settings.APP_NAME,
     version=settings.VERSION,
-    description="LocalLens API — Real neighborhood intelligence without fabrication"
+    description="LocalLens API — Real neighborhood intelligence without fabrication",
+    lifespan=lifespan,
 )
 
 # CORS middleware
 try:
     allowed_cors_origins = settings.get_cors_origins()
-except Exception:
+except Exception as exc:
+    logger.warning("CORS origins could not be resolved at import time: %s", exc)
     allowed_cors_origins = []
 
 app.add_middleware(
@@ -43,17 +72,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-def on_startup():
-    # Production security validation
-    if settings.ENVIRONMENT == "production":
-        settings.get_jwt_secret()
-        settings.get_cors_origins()
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # FastAPI normally echoes the rejected input, including passwords or malformed credentials.
+    if request.url.path.startswith("/api/auth/"):
+        return JSONResponse(status_code=422, content={"error": {"code": "HTTP_422",
+                            "message": "Check the sign-in details and try again."}})
+    return await request_validation_exception_handler(request, exc)
 
-    init_db()
-    from backend.app.db.repository import Repository
-    Repository.provision_admin_user(settings.ADMIN_USERNAME, getattr(settings, "ADMIN_PASSWORD", None))
-    logger.info("LocalLens database initialized and administrator provisioned.")
 
 # Custom error format handler: { "error": { "code": "...", "message": "..." } }
 @app.exception_handler(HTTPException)
@@ -62,7 +88,7 @@ async def custom_http_exception_handler(request: Request, exc: HTTPException):
         status_code=exc.status_code,
         content={
             "error": {
-                "code": f"HTTP_{exc.status_code}",
+                "code": getattr(exc, "public_code", f"HTTP_{exc.status_code}"),
                 "message": exc.detail
             }
         }
@@ -70,7 +96,7 @@ async def custom_http_exception_handler(request: Request, exc: HTTPException):
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled server error")
+    logger.error("Unhandled server error (%s)", type(exc).__name__)
     return JSONResponse(
         status_code=500,
         content={
@@ -93,6 +119,11 @@ app.include_router(user_router)
 app.include_router(reports_router)
 app.include_router(payments_router)
 app.include_router(admin_router)
+
+@app.get("/health", tags=["Health"])
+async def root_health_check():
+    return await health_check()
+
 
 @app.get("/")
 async def root():

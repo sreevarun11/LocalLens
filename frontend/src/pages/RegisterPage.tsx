@@ -1,6 +1,8 @@
+import { GoogleSignIn } from '../components/common/GoogleSignIn';
+import { AccountFrame } from '../components/common/AccountFrame';
 import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { UserPlus, AlertCircle, ArrowRight, ShieldCheck, Copy, Download, Check } from 'lucide-react';
+import { AlertCircle, ArrowRight, ShieldCheck, Copy, Download, Check } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export const RegisterPage: React.FC = () => {
@@ -69,18 +71,16 @@ export const RegisterPage: React.FC = () => {
 
   if (recoveryCodes && recoveryCodes.length > 0) {
     return (
-      <div className="min-h-[80vh] flex flex-col justify-center py-12 sm:px-6 lg:px-8">
+      <div className="min-h-[75vh] flex flex-col justify-center py-10 px-4">
         <div className="sm:mx-auto sm:w-full sm:max-w-lg">
           <div className="bg-white py-8 px-6 shadow-sm border border-slate-200 rounded-3xl sm:px-10 space-y-6">
             <div className="text-center space-y-2">
               <div className="inline-flex p-3 bg-amber-50 text-amber-700 rounded-2xl mb-1">
                 <ShieldCheck className="w-7 h-7" />
               </div>
-              <h2 className="font-display text-2xl font-bold text-navy-900 tracking-tight">
-                Save Your Recovery Codes
-              </h2>
-              <p className="text-xs text-slate-600 leading-relaxed max-w-md mx-auto">
-                LocalLens uses secure cryptographic recovery codes. We do not use email reset links. <b>These 10 single-use codes are the only way to recover your account if you forget your password.</b>
+              <h1 className="font-display text-4xl text-ink">Save your recovery codes</h1>
+              <p className="text-sm text-slate-600 leading-relaxed max-w-md mx-auto">
+                Store these {recoveryCodes.length} one-time codes somewhere private. You need one to reset your password. A recovery link cannot be sent by email.
               </p>
             </div>
 
@@ -144,84 +144,64 @@ export const RegisterPage: React.FC = () => {
   }
 
   return (
-    <div className="min-h-[80vh] flex flex-col justify-center py-12 sm:px-6 lg:px-8">
-      <div className="sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="text-center">
-          <div className="inline-flex p-3 bg-teal-50 text-teal-700 rounded-2xl mb-3">
-            <UserPlus className="w-6 h-6" />
-          </div>
-          <h2 className="font-display text-2xl font-bold text-navy-900 tracking-tight">
-            Create your account
-          </h2>
-          <p className="mt-1 text-xs text-slate-500">
-            Sign up to receive 3 free verified decision report credits.
-          </p>
-        </div>
-      </div>
-
-      <div className="mt-8 sm:mx-auto sm:w-full sm:max-w-md">
-        <div className="bg-white py-8 px-6 shadow-sm border border-slate-200 rounded-3xl sm:px-10 space-y-6">
+    <AccountFrame title="Create your account"
+      description="Save your shortlist and start with three report credits."
+      caption={<>Compare the places<br/><em>you might call home.</em></>}>
+          <GoogleSignIn onSignedIn={() => navigate('/dashboard', {replace: true})} disabled={isLoading} />
           {error && (
             <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2.5 text-xs text-rose-800">
               <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <span role="alert">{error}</span>
             </div>
           )}
 
-          <div className="p-3 bg-teal-50/60 border border-teal-200/80 rounded-2xl flex items-start gap-2.5 text-xs text-teal-900">
-            <ShieldCheck className="w-4 h-4 text-teal-600 shrink-0 mt-0.5" />
-            <span>
-              Direct account creation with Argon2id cryptographic hashing. 3 free decision reports granted immediately upon sign up.
-            </span>
-          </div>
-
-          <form className="space-y-4" onSubmit={handleSubmit}>
+          <form className="space-y-3" onSubmit={handleSubmit}>
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="new-username" className="block text-xs font-semibold text-slate-700 mb-1">
                 Username <span className="text-rose-500">*</span>
               </label>
-              <input
+              <input id="new-username" autoComplete="username"
                 type="text"
                 required
                 minLength={3}
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="e.g. ganeshthedev"
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent font-mono"
+                placeholder="Choose a username"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Display Name (Optional)
+              <label htmlFor="display-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                Display name (optional)
               </label>
-              <input
+              <input id="display-name" autoComplete="nickname"
                 type="text"
                 value={displayName}
                 onChange={(e) => setDisplayName(e.target.value)}
-                placeholder="e.g. Ganesh The Dev (optional)"
+                placeholder="Your preferred name"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Email Address (Optional)
+              <label htmlFor="contact-email" className="block text-xs font-semibold text-slate-700 mb-1">
+                Email (optional)
               </label>
-              <input
+              <input id="contact-email" autoComplete="email"
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@gmail.com (optional)"
+                placeholder="Email address"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent"
               />
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
+              <label htmlFor="new-password" className="block text-xs font-semibold text-slate-700 mb-1">
                 Password <span className="text-rose-500">*</span>
               </label>
-              <input
+              <input id="new-password" autoComplete="new-password"
                 type="password"
                 required
                 minLength={10}
@@ -230,27 +210,25 @@ export const RegisterPage: React.FC = () => {
                 placeholder="At least 10 characters"
                 className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500 focus:border-transparent"
               />
-              <span className="text-[10px] text-slate-400 mt-1 block">Minimum 10 characters required.</span>
+              <span className="text-xs text-slate-600 mt-2 block">Save your recovery codes on the next screen.</span>
             </div>
 
             <button
               type="submit"
               disabled={isLoading}
-              className="w-full mt-2 py-2.5 px-4 rounded-xl text-xs font-semibold text-white bg-navy-900 hover:bg-navy-800 transition-colors shadow-xs flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+              className="action w-full disabled:opacity-50"
             >
-              <span>{isLoading ? 'Creating account...' : 'Create Account'}</span>
+              <span>{isLoading ? 'Creating account...' : 'Create account'}</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </form>
 
-          <div className="text-center pt-2 border-t border-slate-100 text-xs text-slate-500">
+          <div className="text-center text-sm text-slate-500">
             Already have an account?{' '}
             <Link to="/login" className="font-semibold text-teal-700 hover:underline">
               Sign in
             </Link>
           </div>
-        </div>
-      </div>
-    </div>
+    </AccountFrame>
   );
 };

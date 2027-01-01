@@ -26,6 +26,7 @@ class CanonicalLocation(BaseModel):
     state: str | None = None
     country: str | None = None
     postal_code: str | None = None
+    approximate_postal: bool = False
     provider: str
 
     def __init__(self, **data):
@@ -69,3 +70,7 @@ class PlacesData(BaseModel):
     cap_reached: bool = False
     total_found: int | None = None
     displayed_count: int | None = None
+    query_completed: bool = False
+    surveyed_categories: list[str] | None = None
+    counts_complete: bool = False
+    nearest_by_category: dict[str, int] = Field(default_factory=dict)

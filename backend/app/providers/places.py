@@ -10,7 +10,7 @@ from backend.app.providers.base import PlacesProvider, StoragePolicy
 from backend.app.schemas.base import ModuleResult, DataSourceInfo, Coverage
 from backend.app.schemas.location import PlaceItem, PlacesData
 from backend.app.utils.geo import haversine_distance_m
-from backend.app.config import settings
+from backend.app.config import settings, resolve_project_path
 
 logger = logging.getLogger(__name__)
 
@@ -101,7 +101,10 @@ out center {limit};"""
                     resp = await client.post(mirror, data={"data": query}, headers=headers)
                     if resp.status_code == 200:
                         data = resp.json()
-                        elements = data.get("elements", [])
+                        if data.get("remark") or not isinstance(data.get("elements"), list):
+                            fetch_error = "Incomplete Overpass response"
+                            continue
+                        elements = data["elements"]
                         fetch_error = None
                         break
                     else:
@@ -212,7 +215,9 @@ out center {limit};"""
                 places=places,
                 counts_by_category=counts,
                 radius_m=radius_m,
-                cap_reached=cap_reached
+                cap_reached=cap_reached,
+                query_completed=True, surveyed_categories=categories,
+                counts_complete=not cap_reached
             ),
             sources=[source_info],
             coverage=Coverage(
@@ -295,7 +300,10 @@ class GooglePlacesProvider(PlacesProvider):
                 resp = await client.get(url, params=params)
                 if resp.status_code == 200:
                     data = resp.json()
-                    results = data.get("results", [])
+                    if data.get("status") not in ("OK", "ZERO_RESULTS") or not isinstance(data.get("results"), list):
+                        raise ValueError("Google Places did not complete the query.")
+                    capped = bool(data.get("next_page_token"))
+                    results = data["results"]
                     places: list[PlaceItem] = []
                     counts: dict[str, int] = {
                         "healthcare": 0, "education": 0, "safety_infrastructure": 0,
@@ -322,7 +330,10 @@ class GooglePlacesProvider(PlacesProvider):
                             cat = "daily_life"
                         elif any(t in types for t in ["subway_station", "transit_station", "bus_station", "train_station"]):
                             cat = "transport"
-
+                        elif not any(t in types for t in ("cafe", "restaurant", "park", "gym", "shopping_mall")):
+                            continue
+                        if dist > radius_m or (categories and cat not in categories):
+                            continue
                         places.append(PlaceItem(
                             id=r.get("place_id", f"gp_{p_lat}_{p_lng}"),
                             name=r.get("name", "Unnamed place"),
@@ -345,21 +356,23 @@ class GooglePlacesProvider(PlacesProvider):
 
                     return ModuleResult[PlacesData](
                         module="places",
-                        status="available" if total > 0 else "unavailable",
+                        status=("limited" if capped else "available") if total else "unavailable",
                         provenance_kind="map_listing",
-                        data=PlacesData(places=places, counts_by_category=counts, radius_m=radius_m, cap_reached=False),
+                        data=PlacesData(places=places, counts_by_category=counts, radius_m=radius_m,
+                                        cap_reached=capped, query_completed=True, surveyed_categories=categories,
+                                        counts_complete=not capped),
                         sources=[self.get_data_source_info()],
                         coverage=Coverage(
                             granularity="nearby_place",
                             radius_m=radius_m,
-                            result_count=total,
+                            result_count=total, result_cap_reached=capped,
                             nearest_distance_m=nearest_m
                         ),
                         fetched_at=datetime.utcnow(),
                         limitations=["Google Places listings are live and subject to search radius limits."]
                     )
-        except Exception as e:
-            logger.error(f"Google Places error: {e}")
+        except Exception:
+            logger.warning("Google Places request failed.")
 
         return ModuleResult[PlacesData](
             module="places",
@@ -389,9 +402,9 @@ class TelanganaPlacesProvider(PlacesProvider):
 
     def __init__(self, db_path: str | None = None):
         if db_path:
-            self.db_path = db_path
+            self.db_path = resolve_project_path(db_path)
         elif getattr(settings, "TELANGANA_PLACES_DB_PATH", None):
-            self.db_path = os.path.abspath(settings.TELANGANA_PLACES_DB_PATH)
+            self.db_path = resolve_project_path(settings.TELANGANA_PLACES_DB_PATH)
         else:
             base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
             self.db_path = os.path.join(base_dir, "data", "telangana_places.db")
@@ -455,12 +468,12 @@ class TelanganaPlacesProvider(PlacesProvider):
             self._metadata_cache = meta
             return meta
         except Exception as e:
-            logger.warning(f"Error reading dataset metadata: {e}")
+            logger.warning(f"Error reading dataset metadata ({type(e).__name__})")
             return {}
 
     def get_data_source_info(self) -> DataSourceInfo:
         meta = self.get_metadata()
-        timestamp = meta.get("dataset_timestamp", "2026-10-15")
+        timestamp = meta.get("dataset_timestamp") or "date unavailable"
         return DataSourceInfo(
             name=self.name,
             license=self.license,
@@ -537,10 +550,9 @@ class TelanganaPlacesProvider(PlacesProvider):
 
                 cat = r["category"]
                 # Accumulate actual complete category counts for ALL facilities inside the survey radius
-                counts[cat] = counts.get(cat, 0) + 1
-
                 if categories and cat not in categories:
                     continue
+                counts[cat] = counts.get(cat, 0) + 1
 
                 all_matching_places.append(PlaceItem(
                     id=r["id"],
@@ -556,7 +568,7 @@ class TelanganaPlacesProvider(PlacesProvider):
                 ))
 
         except Exception as e:
-            logger.error(f"Error querying Telangana places database: {e}")
+            logger.error(f"Error querying Telangana places database ({type(e).__name__})")
             return ModuleResult[PlacesData](
                 module="places",
                 status="error",
@@ -579,7 +591,7 @@ class TelanganaPlacesProvider(PlacesProvider):
         nearest_m = displayed_places[0].distance_m if displayed_places else None
 
         meta = self.get_metadata()
-        ds_time = meta.get("dataset_timestamp", "2026-10-15")
+        ds_time = meta.get("dataset_timestamp")
 
         status: Literal["available", "limited", "unavailable", "error"] = "available"
         if total_found == 0:
@@ -589,7 +601,7 @@ class TelanganaPlacesProvider(PlacesProvider):
 
         limitations = [
             "Straight-line distances shown; actual walking or driving distance may be longer.",
-            f"Statewide OpenStreetMap extract snapshot: {ds_time}.",
+            f"Statewide OpenStreetMap extract snapshot: {ds_time}." if ds_time else "Extract date unavailable.",
             "Completeness varies by locality; in rural regions, absence of a record in OSM data does not imply the facility does not exist physically."
         ]
         if cap_reached:
@@ -612,6 +624,11 @@ class TelanganaPlacesProvider(PlacesProvider):
             data=PlacesData(
                 places=displayed_places,
                 counts_by_category=counts,
+                query_completed=True, surveyed_categories=categories, counts_complete=True,
+                nearest_by_category={
+                    cat: min(p.distance_m for p in all_matching_places if p.category == cat)
+                    for cat, count in counts.items() if count
+                },
                 radius_m=radius_m,
                 cap_reached=cap_reached,
                 total_found=total_found,

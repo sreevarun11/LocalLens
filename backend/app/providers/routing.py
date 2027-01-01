@@ -44,7 +44,7 @@ class OSRMRouteProvider(RoutingProvider):
     """
 
     def __init__(self, base_url: Optional[str] = None, timeout_s: float = 8.0):
-        self.base_url = (base_url or getattr(settings, "OSRM_BASE_URL", "http://router.project-osrm.org")).rstrip("/")
+        self.base_url = (base_url or getattr(settings, "OSRM_BASE_URL", "https://router.project-osrm.org")).rstrip("/")
         self.timeout_s = timeout_s
 
     @property
@@ -170,7 +170,7 @@ class OSRMRouteProvider(RoutingProvider):
                 resp = await client.get(url, params=params)
 
                 if resp.status_code != 200:
-                    logger.warning(f"OSRM returned HTTP {resp.status_code} for {origin} -> {destination_coords}")
+                    logger.warning(f"OSRM returned HTTP {resp.status_code}")
                     return ModuleResult[CommuteData](
                         module="commute",
                         status="error",
@@ -195,7 +195,7 @@ class OSRMRouteProvider(RoutingProvider):
                 data = resp.json()
 
         except httpx.TimeoutException:
-            logger.warning(f"OSRM routing timed out after {self.timeout_s}s for {origin} -> {destination_coords}")
+            logger.warning(f"OSRM routing timed out after {self.timeout_s}s")
             return ModuleResult[CommuteData](
                 module="commute",
                 status="error",
@@ -217,12 +217,12 @@ class OSRMRouteProvider(RoutingProvider):
                 ]
             )
         except Exception as e:
-            logger.error(f"OSRM request failed: {e}")
+            logger.error(f"OSRM request failed ({type(e).__name__})")
             return ModuleResult[CommuteData](
                 module="commute",
                 status="error",
                 provenance_kind="derived",
-                message=f"Road-network routing provider unreachable: {str(e)}",
+                message="Road-network routing provider unreachable.",
                 data=CommuteData(
                     origin_coords=origin,
                     destination_name=destination_name,
@@ -279,12 +279,12 @@ class OSRMRouteProvider(RoutingProvider):
                     distance_km=dist_km,
                     distance_m=dist_m,
                     status="available",
-                    route_summary=f"Pedestrian road route (~{dist_km} km)",
+                    route_summary=f"Pace estimate over {dist_km} km of driving roads",
                     route_geometry=geometry,
                     provider=self.name,
                     data_kind="road_network_estimate",
                     limitations=[
-                        "Pedestrian duration is estimated at 4.5 km/h along mapped road geometry.",
+                        "Assumes 4.5 km/h along the driving route. No pedestrian route was calculated.",
                         "Sidewalk availability, pedestrian crossings, and terrain gradients are not verified."
                     ]
                 )
@@ -462,7 +462,7 @@ class GoogleRoutesProvider(RoutingProvider):
                                 limitations=[f"No {m_key} route returned by Google Routes."]
                             )
             except Exception as e:
-                logger.error(f"Google Routes error for {mode}: {e}")
+                logger.error(f"Google Routes error for {mode} ({type(e).__name__})")
 
         return ModuleResult[CommuteData](
             module="commute",

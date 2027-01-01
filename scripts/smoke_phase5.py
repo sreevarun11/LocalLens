@@ -17,6 +17,15 @@ def get(url, headers=None):
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode('utf-8'))
 
+def require_isolated_server():
+    health = get('http://127.0.0.1:8000/api/health')
+    database = health.get('checks', {}).get('database', {})
+    if (health.get('environment') != 'test'
+            or database.get('isolated_test_storage') is not True
+            or database.get('active_mode') != 'sqlite'):
+        raise SystemExit("Smoke tests require a local server started with ENVIRONMENT=test.")
+
+require_isolated_server()
 print("=== 1. Check Profiles Endpoint ===")
 profiles = get('http://127.0.0.1:8000/api/insights/profiles')
 print(f"Profiles count: {len(profiles['profiles'])}")
@@ -86,6 +95,7 @@ for f in blr_insights['findings']:
     print(f"  • [{f['priority']}] ({f['status']}) {f['headline']}")
     print(f"    Detail: {f['detail']}")
 
+require_isolated_server()
 print("\n=== 5. Check Live Report Generation, PDF Download, and QR Verification ===")
 user_email = 'stage5_verifier@example.com'
 try:

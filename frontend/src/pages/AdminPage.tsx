@@ -26,6 +26,7 @@ export const AdminPage: React.FC = () => {
   const [health, setHealth] = useState<any>(null);
   const [providers, setProviders] = useState<any[]>([]);
   const [analytics, setAnalytics] = useState<any>(null);
+  const [diagnostics, setDiagnostics] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<string | null>(null);
@@ -37,14 +38,16 @@ export const AdminPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const [hData, pData, aData] = await Promise.all([
+      const [hData, pData, aData, dData] = await Promise.all([
         api.getHealth().catch((e) => ({ status: 'error', error: e.message })),
         api.getProviderHealth().catch(() => []),
-        api.getAdminAnalytics().catch(() => null)
+        api.getAdminAnalytics().catch(() => null),
+        api.getAdminDiagnostics().catch(() => null)
       ]);
       setHealth(hData);
       setProviders(Array.isArray(pData) ? pData : (pData?.providers || []));
       setAnalytics(aData);
+      setDiagnostics(dData);
       setLastChecked(new Date().toLocaleTimeString());
     } catch (err: any) {
       setError(err.message || 'Failed to retrieve system diagnostics');
@@ -60,23 +63,23 @@ export const AdminPage: React.FC = () => {
   }, [authLoading, isAuthenticated, isAdmin]);
 
   const getStatusBadge = (status: string, configured: boolean) => {
-    if (status === 'operational') {
+    if (status === 'configured' || status === 'operational') {
       return (
         <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-xs font-semibold">
-          <CheckCircle2 className="h-3.5 w-3.5" /> Operational
+          <CheckCircle2 className="h-3.5 w-3.5" /> {status === 'configured' ? 'Configured' : 'Operational'}
         </span>
       );
     }
-    if (!configured || status?.includes('unconfigured')) {
+    if (!configured || status?.includes('unconfigured') || status === 'deterministic_fallback_active') {
       return (
         <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-700 border border-amber-200 rounded text-xs font-semibold">
-          <AlertTriangle className="h-3.5 w-3.5" /> Config Required
+          <AlertTriangle className="h-3.5 w-3.5" /> {(status || 'unavailable').replace(/_/g, ' ')}
         </span>
       );
     }
     return (
       <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-rose-50 text-rose-700 border border-rose-200 rounded text-xs font-semibold">
-        <XCircle className="h-3.5 w-3.5" /> Degraded / Offline
+        <XCircle className="h-3.5 w-3.5" /> {(status || 'unavailable').replace(/_/g, ' ')}
       </span>
     );
   };
@@ -145,7 +148,7 @@ export const AdminPage: React.FC = () => {
             <h1 className="text-2xl font-bold text-slate-900">System Administration & Analytics</h1>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            Real-time diagnostics, live SQLite database records, recent activities, and transparency auditing.
+            Real-time diagnostics, live database records, recent activities, and transparency auditing.
           </p>
         </div>
 
@@ -177,10 +180,10 @@ export const AdminPage: React.FC = () => {
             <Server className="h-4 w-4 text-teal-700" /> Backend Core
           </div>
           <div className="text-lg font-bold text-slate-800">
-            {health?.status === 'ok' ? 'Online' : 'Checking...'}
+            {!health ? 'Checking…' : health.status === 'ok' ? 'Online' : 'Unavailable'}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">
-            {health?.app || 'LocalLens API'} v{health?.version || '4.0.0'}
+            {health?.app || 'LocalLens API'} v{health?.version || '—'}
           </div>
         </div>
 
@@ -188,18 +191,30 @@ export const AdminPage: React.FC = () => {
           <div className="flex items-center gap-2 text-slate-500 text-xs font-medium mb-1">
             <Database className="h-4 w-4 text-indigo-700" /> Primary Database
           </div>
-          <div className="text-lg font-bold text-slate-800">SQLite 3 (WAL Mode)</div>
-          <div className="text-[11px] text-slate-400 mt-1">backend/data/locallens_dev.db</div>
+          <div className="text-lg font-bold text-slate-800">
+            {(diagnostics?.database?.mode || health?.checks?.database?.active_mode) === 'postgresql'
+              ? (diagnostics?.database?.provider || 'PostgreSQL (Neon Serverless)')
+              : (diagnostics?.database?.mode || health?.checks?.database?.active_mode) === 'sqlite' ? 'SQLite' : 'Unavailable'}
+          </div>
+          <div className="text-[11px] text-slate-400 mt-1">
+            {diagnostics?.database
+              ? `Spatial DB: ${diagnostics.database.telangana_places_db_exists ? 'Ready' : 'Missing'} · Env: ${diagnostics.environment}`
+              : (health?.checks?.database?.status ? `Status: ${health.checks.database.status} (${health.checks.database.latency_ms ?? '—'} ms)` : 'Database diagnostics')}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
           <div className="flex items-center gap-2 text-slate-500 text-xs font-medium mb-1">
-            <Cpu className="h-4 w-4 text-emerald-700" /> Spatial Intelligence
+            <Cpu className="h-4 w-4 text-primary" /> Spatial Intelligence
           </div>
           <div className="text-lg font-bold text-slate-800">
-            {health?.flags?.FEATURE_AI ? 'Dual Model (Gemini + Deterministic)' : 'Deterministic Rules'}
+            {providers.some(p => p.id === 'llm_synthesis' && p.configured) ? 'AI with evidence checks' : 'Deterministic rules'}
           </div>
-          <div className="text-[11px] text-slate-400 mt-1">Zero synthetic hallucination</div>
+          <div className="text-[11px] text-slate-400 mt-1">
+            {diagnostics?.integrations
+              ? `Gemini: ${diagnostics.integrations.gemini_configured ? 'Configured' : 'Fallback'} · OSRM: ${diagnostics.integrations.osrm_configured ? 'Configured' : 'Off'}`
+              : 'Integration details unavailable'}
+          </div>
         </div>
 
         <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
@@ -229,26 +244,26 @@ export const AdminPage: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Registered Accounts</span>
-              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.users?.total_registered ?? 0}</span>
+              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.users?.total_registered ?? '—'}</span>
               <span className="text-[10px] text-slate-400">Total profiles</span>
             </div>
 
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Searches Conducted</span>
-              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.activity?.total_searches ?? 0}</span>
+              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.activity?.total_searches ?? '—'}</span>
               <span className="text-[10px] text-slate-400">Locality explorations</span>
             </div>
 
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Reports Generated</span>
-              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.activity?.total_reports_generated ?? 0}</span>
-              <span className="text-[10px] text-slate-400">{analytics.activity?.total_report_credits_used ?? 0} credits used</span>
+              <span className="text-2xl font-bold text-navy-900 block mt-1">{analytics.activity?.total_reports_generated ?? '—'}</span>
+              <span className="text-[10px] text-slate-400">{analytics.activity?.total_report_credits_used ?? '—'} credits used</span>
             </div>
 
             <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">Successful Orders</span>
               <span className="text-2xl font-bold text-emerald-800 block mt-1">
-                {analytics.payments?.successful_orders ?? 0} <span className="text-xs font-normal text-slate-500">(₹{analytics.payments?.total_revenue_inr ?? 0})</span>
+                {analytics.payments?.successful_orders ?? '—'} <span className="text-xs font-normal text-slate-500">(₹{analytics.payments?.total_revenue_inr ?? '—'})</span>
               </span>
               <span className="text-[10px] text-slate-400">₹{analytics.payments?.report_price_inr ?? 29}/report tier</span>
             </div>

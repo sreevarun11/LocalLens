@@ -3,23 +3,92 @@
 @tailwind utilities;
 
 @layer base {
-  body {
-    @apply bg-slate-50 text-slate-800 antialiased;
+  :root {
+    --paper: theme('colors.paper');
+    --ink: theme('colors.ink');
+    --rule: theme('colors.rule');
+    --primary: theme('colors.primary');
+    --bronze: theme('colors.bronze');
+    --route: theme('colors.navy.500');
   }
+  body { @apply bg-paper text-ink antialiased; }
+  main { overflow-wrap: anywhere; }
+  button:not(:disabled), summary { cursor: pointer; }
+  button, a, input, select, textarea { touch-action: manipulation; }
+  :focus-visible { outline: 3px solid var(--primary); outline-offset: 3px; }
+  input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid var(--primary) !important; }
+  td, th, .font-mono { font-variant-numeric: tabular-nums; }
+  td, th { vertical-align: top; }
+  thead { background: var(--paper); }
+  details { border-block-end: 1px solid var(--rule); padding-block: 1rem; }
+  summary { font-weight: 600; }
 }
-
-/* Custom scrollbars for clean panels */
-::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+@layer components {
+  .control, .quiet, .choice {
+    @apply min-h-10 rounded border border-rule bg-white px-3 py-2 text-[13px] font-semibold text-primary;
+  }
+  .quiet, .choice { @apply inline-flex items-center justify-center gap-2 hover:border-navy-400; }
+  .choice[aria-pressed=true] { @apply bg-primary text-white border-primary; }
+  .decision-page { @apply mx-auto max-w-6xl px-4 py-5 sm:px-7 sm:py-8 text-sm; }
+  .decision-page .section-title { @apply font-display text-[1.8rem] leading-tight text-ink; }
+  .decision-page .action { @apply min-h-11 gap-2; }
+  .decision-page .muted { @apply text-xs leading-relaxed text-slate-600; }
+  .decision-page .panel { @apply rounded-lg bg-white border border-rule p-4 sm:p-5; }
+  .decision-page summary { @apply text-sm text-primary; }
+  .decision-page details[open] > summary { @apply mb-3; }
+  .decision-page button:disabled { @apply opacity-60 cursor-default; }
+  .decision-page .skeleton { @apply rounded bg-slate-100 animate-pulse h-16; }
+  .sheet { @apply rounded-2xl border border-rule bg-white shadow-xs; }
+  .eyebrow { @apply font-mono text-[11px] font-medium uppercase tracking-[.14em]; }
+  .action { @apply inline-flex min-h-12 items-center justify-center gap-3 rounded-lg bg-primary px-5 text-sm font-semibold text-white transition-colors hover:bg-navy-800; }
+  .chapter { transition: background-color 180ms ease; }
+  .chapter:hover { background: #fff9; }
+  .atlas { background-color: var(--primary); }
+  .district-sheet {
+    padding: 1rem 1.25rem;
+    border: 1px solid var(--rule);
+    background-color: theme('colors.slate.50');
+    --grid-line: theme('colors.primary / 5%');
+    background-image: linear-gradient(var(--grid-line) 1px, transparent 1px), linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+  .district-shape {
+    fill: theme('colors.navy.200');
+    stroke: theme('colors.navy.600');
+    stroke-width: .9;
+    cursor: pointer;
+    transition: fill 125ms ease;
+  }
+  .district-shape:hover, .district-shape:focus-visible { fill: theme('colors.navy.400'); stroke: var(--ink); }
+  .district-shape[aria-pressed=true] { fill: var(--bronze); stroke: var(--primary); }
 }
-::-webkit-scrollbar-track {
-  background: #f1f5f9;
+main :is(h1,h2).font-display { font-weight: 400; }
+main h1.font-display:not(.leading-none) { text-wrap: balance; }
+main :is(h2,h3,h4,span).font-display:is(.text-base,.text-sm,.text-xs) { font-family: inherit; }
+main :is(h3,h4).font-display:is(.text-xl,.text-2xl) { font-weight: 400; }
+main table :is(th,td) { border-color: var(--rule); }
+main h1.font-display { font-size: clamp(2rem, 3.2vw, 3.2rem); line-height: 1.04; letter-spacing: -.018em; }
+main .rounded-full:is(span, button, a) { border-radius: .25rem; }
+main .account-form h1.font-display { font-size: clamp(2rem, 3.1vw, 2.6rem); }
+main .font-mono { font-feature-settings: "tnum"; }
+.animate-in { animation: enter 220ms ease-out; }
+.fade-in, .fade-in-50 { --dy: 0px; }
+.fade-in-50 { --alpha: .5; }
+.slide-in-from-right { --dx: 24px; --dy: 0px; }
+.slide-in-from-bottom-2 { --dy: 8px; }
+.zoom-in-95 { --start-size: .95; }
+@keyframes enter {
+  from { opacity: var(--alpha, 0); transform: translate3d(var(--dx, 0),var(--dy, 8px),0) scale(var(--start-size, 1)); }
+  to { opacity: 1; transform: none; }
 }
-::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
-  border-radius: 3px;
+@media (max-width: 640px) {
+  input, select, textarea { font-size: 16px !important; }
+  main button { min-height: 36px; }
 }
-::-webkit-scrollbar-thumb:hover {
-  background: #94a3b8;
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition-duration: 0s !important;
+    scroll-behavior: auto !important;
+  }
 }

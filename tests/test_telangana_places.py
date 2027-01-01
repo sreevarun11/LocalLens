@@ -1,7 +1,7 @@
 import unittest
 import os
 from fastapi.testclient import TestClient
-from backend.app.main import app
+from tests import app
 from backend.app.providers.places import TelanganaPlacesProvider
 from scripts.build_telangana_places_db import map_osm_tags
 

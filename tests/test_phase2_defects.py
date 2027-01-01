@@ -6,7 +6,7 @@ import uuid
 from pypdf import PdfReader
 from fastapi.testclient import TestClient
 
-from backend.app.main import app
+from tests import app
 from backend.app.config import settings
 from backend.app.providers.places import TelanganaPlacesProvider
 from backend.app.providers.environment import get_cams_model_metadata, OpenMeteoAirQualityProvider
@@ -28,7 +28,8 @@ class TestPhase2DefectsAndCorrectness(unittest.TestCase):
         cls.user = Repository.create_user(cls.test_email, cls.test_pass, "Phase 2 Lead", is_email_verified=True)
         # Give report credits
         conn = get_connection()
-        conn.execute("UPDATE report_credits SET credits_remaining = 10 WHERE user_id = ?", (cls.user["id"],))
+        cur = conn.cursor()
+        cur.execute("UPDATE report_credits SET credits_remaining = 10 WHERE user_id = ?", (cls.user["id"],))
         conn.commit()
         conn.close()
         cls.token = create_access_token(cls.user["id"], cls.user["email"], True)
@@ -137,12 +138,8 @@ class TestPhase2DefectsAndCorrectness(unittest.TestCase):
         self.assertEqual(europe_meta["domain"], "cams_europe")
         self.assertEqual(europe_meta["resolution_km"], 11.0)
 
-    def test_05_pdf_single_page_default(self):
-        """
-        PDF Redesign Specification:
-        When no optional user property context or comparison is present,
-        the generated PDF must be STRICTLY ONE PAGE.
-        """
+    def test_05_pdf_default_flow(self):
+        """The default report should flow without an empty property supplement."""
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
             tmp_path = tmp.name
 
@@ -175,17 +172,16 @@ class TestPhase2DefectsAndCorrectness(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(pdf_path))
             reader = PdfReader(pdf_path)
-            self.assertEqual(len(reader.pages), 1, f"Expected exactly 1 page for default report, got {len(reader.pages)}")
+            text = "\n".join(page.extract_text() for page in reader.pages)
+            self.assertLess(text.index("Neighbourhood at a glance"), text.index("Nearby everyday essentials"))
+            self.assertIn("SOURCES AND VERIFICATION", text)
+            self.assertNotIn("Property details you supplied", text)
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    def test_06_pdf_max_two_pages_with_context(self):
-        """
-        PDF Redesign Specification:
-        When user property context, comparison, and checklist are all present,
-        the generated PDF must NOT exceed TWO PAGES.
-        """
+    def test_06_pdf_full_context(self):
+        """Allow pagination to follow content while retaining all selected information."""
         with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
             tmp_path = tmp.name
 
@@ -218,7 +214,13 @@ class TestPhase2DefectsAndCorrectness(unittest.TestCase):
             )
             self.assertTrue(os.path.exists(pdf_path))
             reader = PdfReader(pdf_path)
-            self.assertEqual(len(reader.pages), 2, f"Expected exactly 2 pages with supplemental context, got {len(reader.pages)}")
+            text = "\n".join(page.extract_text() for page in reader.pages)
+            for expected in ("Property details you supplied", "Block B, Green View Residency",
+                             "Kukatpally", "Check evening street lighting", "SOURCES AND VERIFICATION"):
+                self.assertIn(expected, text)
+            for page in reader.pages:
+                self.assertEqual(page.extract_text().count("SOURCES AND VERIFICATION"), 1)
+            self.assertLess(text.index("Questions for your visit"), text.rindex("SOURCES AND VERIFICATION"))
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)

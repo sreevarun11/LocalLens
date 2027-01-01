@@ -34,38 +34,38 @@ export const DataCoveragePanel: React.FC<DataCoveragePanelProps> = ({
       id: 'places',
       label: 'Nearby Amenities',
       status: placesResult ? placesResult.status : 'unavailable',
-      depthText: placesResult?.data?.places
-        ? `${placesResult.data.places.length} listings within 1.5 km ${
-            placesResult.coverage.result_cap_reached ? '(result limit reached — count is lower bound)' : '(complete within radius)'
-          }`
-        : 'Amenities not loaded',
-      sourceName: placesResult?.sources[0]?.name || 'OpenStreetMap',
-      whyText: 'POIs are queried live within a 1500m straight-line radius from OpenStreetMap or Google Places.'
+      depthText: placesResult?.data?.query_completed || placesResult?.data?.places?.length
+        ? `${placesResult.data.places.length} displayed${placesResult.coverage?.radius_m ? ' within ' + placesResult.coverage.radius_m + ' m' : ''}${placesResult.data.cap_reached ? ' (display limited)' : ''}`
+        : 'Survey unavailable',
+      sourceName: placesResult?.sources[0]?.name || 'Source unavailable',
+      whyText: 'Straight-line distances use the selected survey radius. Map coverage varies by location.'
     },
     {
       id: 'environment',
       label: 'Environment (Air)',
-      status: envResult ? envResult.status : 'limited',
-      depthText: envResult?.data
-        ? `Modeled atmospheric reanalysis (~11 km grid)`
-        : 'Modeled regional estimate',
-      sourceName: envResult?.sources[0]?.name || 'Open-Meteo CAMS',
-      whyText: 'Values represent European Copernicus atmospheric reanalysis. Ground monitoring station data is subject to sensor availability.'
+      status: envResult?.status || 'unavailable',
+      depthText: envResult?.data?.aqi == null ? 'Air quality unavailable'
+        : envResult.provenance_kind === 'station_measurement' ? 'Station measurement'
+        : envResult.data.model_grid_resolution_km ? `Model grid (~${envResult.data.model_grid_resolution_km} km)` : 'Regional estimate',
+      sourceName: envResult?.sources[0]?.name || 'Source unavailable',
+      whyText: 'Air quality readings and regional models may differ from conditions at the property.'
     },
     {
       id: 'water',
-      label: 'Water Quality',
-      status: waterResult ? waterResult.status : 'unavailable',
-      depthText: 'No integrated dataset for this locality',
-      sourceName: 'CGWB / State Water Boards',
-      whyText: 'Official water quality data is published periodically in static district reports rather than locality-level machine APIs.'
+      label: 'Groundwater extraction',
+      status: waterResult?.status || 'unavailable',
+      depthText: waterResult?.data?.assessment_category
+        ? `${waterResult.data.assessment_category} (${waterResult.data.category_year || 'year unavailable'})`
+        : 'Classification unavailable',
+      sourceName: waterResult?.sources[0]?.name || 'Source unavailable',
+      whyText: 'An aquifer assessment cannot establish drinking water quality at the tap.'
     },
     {
       id: 'crime',
       label: 'Crime Statistics',
-      status: crimeResult ? crimeResult.status : 'unavailable',
+      status: 'unavailable',
       depthText: 'Locality-level statistics unavailable',
-      sourceName: 'NCRB (National Crime Records Bureau)',
+      sourceName: crimeResult?.sources[0]?.name || 'Source unavailable',
       whyText: 'Government crime records are aggregated annually by police commissionerate or district boundaries and cannot be reliably assigned to single neighborhoods.'
     }
   ];

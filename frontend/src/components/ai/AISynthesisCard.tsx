@@ -86,7 +86,7 @@ export const AISynthesisCard: React.FC<AISynthesisCardProps> = ({
 
   return (
     <>
-      <div className="p-6 bg-gradient-to-br from-white via-slate-50 to-teal-50/20 rounded-3xl border border-slate-200 shadow-xs space-y-5">
+      <div className="p-6 bg-white rounded-3xl border border-slate-200 shadow-xs space-y-5">
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-slate-200/80 pb-4">
           <div className="flex items-center gap-2.5">

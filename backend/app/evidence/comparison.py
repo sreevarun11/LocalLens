@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 from backend.app.schemas.base import ModuleResult, DataSourceInfo, Coverage
 from backend.app.schemas.location import PlacesData
 from backend.app.schemas.modules import AirQualityData, WaterQualityData, CrimeData, CommuteData
+from backend.app.evidence.coverage import place_metrics, surveyed, usable
 from backend.app.evidence.personalization import PriorityKey
 
 ComparabilityStatus = Literal["comparable", "partly_comparable", "not_comparable"]
@@ -77,30 +78,28 @@ class ComparisonEngine:
 
         for prio in active_priorities:
             if prio in cat_labels:
-                places_list_a = [p for p in (places_a.data.places if (places_a and places_a.data) else []) if p.category == prio or (prio == "parks" and p.subcategory == "park")]
-                places_list_b = [p for p in (places_b.data.places if (places_b and places_b.data) else []) if p.category == prio or (prio == "parks" and p.subcategory == "park")]
-
-                nearest_a = places_list_a[0].distance_m if places_list_a else None
-                nearest_b = places_list_b[0].distance_m if places_list_b else None
-                count_a = len(places_list_a)
-                count_b = len(places_list_b)
-
-                cap_a = places_a.coverage.result_cap_reached if places_a else False
-                cap_b = places_b.coverage.result_cap_reached if places_b else False
+                nearest_a, count_a, cap_a = place_metrics(places_a, prio)
+                nearest_b, count_b, cap_b = place_metrics(places_b, prio)
 
                 # Evaluate Comparability
                 comp_status: ComparabilityStatus = "comparable"
                 comp_reason: str | None = None
-                if not same_source:
+                if count_a is None or count_b is None:
                     comp_status = "not_comparable"
-                    comp_reason = "Different data sources used."
+                    comp_reason = "Search coverage is incomplete for this category."
+                elif (not same_source or places_a.source_updated_at != places_b.source_updated_at
+                      or places_a.data.radius_m != radius_m or places_b.data.radius_m != radius_m):
+                    comp_status = "not_comparable"
+                    comp_reason = "Different data sources, survey radii or map dates."
                 elif cap_a or cap_b:
                     comp_status = "partly_comparable"
                     comp_reason = "Provider result cap reached on one or both sides; counts represent lower bounds."
 
                 # Nearest Distance Row
                 diff_dist = None
-                if nearest_a is not None and nearest_b is not None:
+                if comp_status != "comparable":
+                    diff_dist = None
+                elif nearest_a is not None and nearest_b is not None:
                     if abs(nearest_a - nearest_b) >= 200:
                         if nearest_a < nearest_b:
                             diff_dist = f"{loc_a_name} has a facility within {nearest_a}m; {loc_b_name}'s nearest listed is {nearest_b}m."
@@ -109,6 +108,8 @@ class ComparisonEngine:
                         key_differences.append(diff_dist)
                     else:
                         diff_dist = f"Similar proximity: {nearest_a}m in {loc_a_name} vs {nearest_b}m in {loc_b_name}."
+                elif (nearest_a is None and count_a) or (nearest_b is None and count_b):
+                    diff_dist = None
                 elif nearest_a is not None and nearest_b is None:
                     diff_dist = f"{loc_a_name} has a facility within {nearest_a}m; no listing found in {loc_b_name} within search radius."
                     key_differences.append(diff_dist)
@@ -136,16 +137,11 @@ class ComparisonEngine:
 
                 # Count within radius row
                 diff_count = None
-                val_a_display = f"≥ {count_a}" if cap_a else count_a
-                val_b_display = f"≥ {count_b}" if cap_b else count_b
-
-                if cap_a and cap_b:
-                    diff_count = "Both localities reached the provider result limit; compare nearest facility distances instead."
-                elif cap_a and not cap_b and count_a >= count_b:
-                    diff_count = f"{loc_a_name} reached provider limit (≥ {count_a} listings) while {loc_b_name} has {count_b} listings."
-                elif cap_b and not cap_a and count_b >= count_a:
-                    diff_count = f"{loc_b_name} reached provider limit (≥ {count_b} listings) while {loc_a_name} has {count_a} listings."
-                elif count_a != count_b:
+                val_a_display = f"≥ {count_a}" if cap_a and count_a is not None else count_a
+                val_b_display = f"≥ {count_b}" if cap_b and count_b is not None else count_b
+                if comp_status == "partly_comparable":
+                    diff_count = "One or both searches reached the provider result limit. Counts are lower bounds where marked."
+                elif comp_status == "comparable" and count_a != count_b:
                     diff_count = f"{count_a} listings identified in {loc_a_name} vs {count_b} in {loc_b_name}."
 
                 radius_km_str = f"{radius_m / 1000:g} km" if radius_m >= 1000 else f"{radius_m} m"
@@ -165,45 +161,69 @@ class ComparisonEngine:
                     caveat=osm_caveat
                 ))
 
-        # 2. Compare Environment (Air Quality)
-        env_source_a = env_a.sources[0].name if (env_a and env_a.sources) else "Open-Meteo"
-        env_source_b = env_b.sources[0].name if (env_b and env_b.sources) else "Open-Meteo"
-        aqi_a = env_a.data.aqi if (env_a and env_a.data) else None
-        aqi_b = env_b.data.aqi if (env_b and env_b.data) else None
+        def source(result):
+            return result.sources[0].name if result and result.sources else "Unknown"
 
-        env_diff = None
-        if aqi_a is not None and aqi_b is not None:
+        def metric(category, key, label, a, b, left, right, caveat, unit=None, aligned=True):
+            both = a is not None and b is not None
+            comparable = both and aligned and source(left) == source(right) != "Unknown"
+            if not both:
+                missing = [name for name, value in ((loc_a_name, a), (loc_b_name, b)) if value is None]
+                data_gaps.append(f"{label} unavailable for {', '.join(missing)}.")
+            rows.append(ComparisonRow(
+                category=category, priority=category, metric=key, label=label,
+                val_a=a, val_b=b, unit=unit, source_a=source(left), source_b=source(right),
+                comparability="comparable" if comparable else "not_comparable",
+                comparability_reason=None if comparable else "Missing data or different sources, periods or geographic levels.",
+                caveat=caveat,
+            ))
+            return comparable
+
+        aqi_a = env_a.data.aqi if usable(env_a) else None
+        aqi_b = env_b.data.aqi if usable(env_b) else None
+        aligned = bool(usable(env_a) and usable(env_b) and env_a.provenance_kind == env_b.provenance_kind
+                       and env_a.data.aqi_scale == env_b.data.aqi_scale == "US AQI"
+                       and env_a.measured_at is not None and env_a.measured_at == env_b.measured_at
+                       and env_a.data.model_grid_resolution_km == env_b.data.model_grid_resolution_km)
+        if metric("environment", "aqi", "Ambient Air Quality (US AQI)", aqi_a, aqi_b, env_a, env_b,
+                  "Regional model grids and monitoring stations cannot resolve building conditions.", "US AQI", aligned):
             if abs(aqi_a - aqi_b) >= 10:
-                env_diff = f"{loc_a_name} ambient US AQI is {aqi_a}; {loc_b_name} is {aqi_b}."
-                key_differences.append(env_diff)
-            else:
-                env_diff = f"Comparable atmospheric AQI ({aqi_a} in {loc_a_name} vs {aqi_b} in {loc_b_name})."
+                key_differences.append(f"US AQI in {loc_a_name} is {aqi_a} and in {loc_b_name} is {aqi_b}.")
 
-        rows.append(ComparisonRow(
-            category="environment",
-            priority="environment",
-            metric="aqi",
-            label="Ambient Air Quality (US AQI)",
-            val_a=aqi_a,
-            val_b=aqi_b,
-            unit="US AQI",
-            comparability="comparable" if (aqi_a and aqi_b) else "partly_comparable",
-            comparability_reason="Modeled regional reanalysis estimate (ECMWF CAMS ~40 km grid in India), not site-specific sensors." if (aqi_a or aqi_b) else "Environmental data unavailable",
-            difference_statement=env_diff,
-            source_a=env_source_a,
-            source_b=env_source_b,
-            caveat="Modeled estimates represent broad regional grids and do not reflect micro-level building conditions."
-        ))
+        def groundwater(result):
+            if usable(result) and result.data.assessment_category:
+                w = result.data
+                return f"{w.assessment_category} ({w.data_level}, {w.category_year or 'year unavailable'})"
 
-        # 3. Data Gaps and Coverage Differences
-        data_gaps.append("Locality-level water quality datasets are unavailable from integrated sources for both areas.")
-        data_gaps.append("Locality-level crime incident statistics are unavailable from official sources for both areas.")
+        if water_a or water_b:
+            aligned = bool(usable(water_a) and usable(water_b) and water_a.data.category_year
+                           and water_a.data.category_year == water_b.data.category_year
+                           and water_a.data.data_level == water_b.data.data_level)
+            metric("water", "assessment_category", "Groundwater classification", groundwater(water_a),
+                   groundwater(water_b), water_a, water_b, "Regional extraction pressure does not establish potability.",
+                   aligned=aligned)
+        if crime_a or crime_b:
+            def nearest_facility(result):
+                if usable(result):
+                    return min((f.distance_m for f in getattr(result.data, "nearby_facilities", [])), default=None)
+            metric("safety_infrastructure", "nearest_emergency_m", "Nearest mapped emergency facility",
+                   nearest_facility(crime_a), nearest_facility(crime_b), crime_a, crime_b,
+                   "Facility proximity cannot establish incident rates or response times.", "meters",
+                   aligned=bool(usable(crime_a) and usable(crime_b)
+                                and crime_a.coverage.radius_m == crime_b.coverage.radius_m == radius_m
+                                and crime_a.source_updated_at == crime_b.source_updated_at
+                                and not crime_a.coverage.result_cap_reached and not crime_b.coverage.result_cap_reached))
 
-        cov_a_count = places_a.coverage.result_count if places_a else 0
-        cov_b_count = places_b.coverage.result_count if places_b else 0
-        coverage_diffs.append(
-            f"Mapped amenity density: {cov_a_count} total POIs in {loc_a_name} vs {cov_b_count} in {loc_b_name}."
-        )
+        data_gaps.extend(["Building-level drinking water quality requires on-site verification.",
+                          "Locality-level crime statistics are unavailable from the integrated sources."])
+        for name, result in ((loc_a_name, places_a), (loc_b_name, places_b)):
+            if not surveyed(result):
+                data_gaps.append(f"Map search unavailable for {name}.")
+                continue
+            count = result.coverage.result_count
+            if count is not None:
+                qualifier = "at least " if result.coverage.result_cap_reached and not result.data.counts_complete else ""
+                coverage_diffs.append(f"{name} returned {qualifier}{count} mapped listings from {source(result)}.")
 
         return LocalityComparisonSummary(
             locality_a_name=loc_a_name,

@@ -1,5 +1,12 @@
 # Environment variables / secrets
 .env
+.env.*
+!.env.example
+.neon
+*.pem
+*.p12
+*.pfx
+*.key
 
 # Python
 .venv/
@@ -18,7 +25,15 @@ build/
 # Local database & extracts
 *.db
 !backend/data/telangana_places.db
+!backend/data/india_search.db
 *.bak
+*.backup
+*.dump
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite
 *.sqlite3
 *.pbf
@@ -27,6 +42,7 @@ backend/data/backups/
 backend/data/locallens_dev.db
 
 # Generated reports
+_preview_editorial_sample.pdf
 backend/data/reports/
 data/reports/
 

@@ -1,0 +1,3 @@
+# Offline data preparation only. The API serves the built spatial database.
+-r requirements.txt
+osmium>=3.7.0

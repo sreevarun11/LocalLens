@@ -34,22 +34,11 @@ TABLE_ORDER = [
     "report_data_snapshots", "report_properties", "payments", "feedback", "app_events"
 ]
 
-def mask_connection_string(url: str) -> str:
-    """Mask credentials in a PostgreSQL connection string for safe logging."""
-    if not url:
-        return "<not-configured>"
-    try:
-        if "@" in url:
-            prefix, rest = url.split("@", 1)
-            scheme = prefix.split("://")[0] if "://" in prefix else "postgresql"
-            return f"{scheme}://***:***@{rest}"
-        return "postgresql://***:***"
-    except Exception:
-        return "postgresql://***:***"
 
 def parse_args(args=None):
-    parser = argparse.ArgumentParser(description="Migrate LocalLens SQLite database to PostgreSQL / Supabase")
+    parser = argparse.ArgumentParser(description="Migrate LocalLens SQLite database to PostgreSQL (Neon Serverless)")
     parser.add_argument("--dry-run", action="store_true", help="Perform preflight checks without executing schema changes or data writes")
+    parser.add_argument("--offline-source", type=Path, help="Dry-run only: inspect this SQLite file without loading .env or contacting PostgreSQL")
     parser.add_argument("--db-url", type=str, default=None, help="PostgreSQL connection string (defaults to DATABASE_URL in .env)")
     return parser.parse_args(args)
 
@@ -165,17 +154,23 @@ def execute_data_migration(conn_sq, conn_pg, table_order=TABLE_ORDER):
         print("[SUCCESS] Data migration committed successfully as a single atomic transaction!")
         return source_counts
 
-    except Exception as e:
+    except Exception:
         conn_pg.rollback()
-        print(f"\n[ROLLBACK] Migration failed: {e}. All changes rolled back cleanly.")
+        print("\n[ROLLBACK] Data transfer failed. All data changes were rolled back.")
         raise
 
 def run_migration(cli_args=None):
     args = parse_args(cli_args)
 
-    # Load .env if present
+    if args.offline_source is not None:
+        if not args.dry_run or args.db_url:
+            raise ValueError("--offline-source requires --dry-run without a PostgreSQL target.")
+    elif os.getenv("ENVIRONMENT") == "test":
+        raise RuntimeError("Test runs require an explicit offline SQLite source.")
+
+    # Load .env only for the explicit migration workflow.
     env_file = PROJECT_ROOT / ".env"
-    if env_file.exists():
+    if args.offline_source is None and env_file.exists():
         with open(env_file, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -186,13 +181,19 @@ def run_migration(cli_args=None):
                     if key not in os.environ and val:
                         os.environ[key] = val
 
-    db_url = args.db_url or os.getenv("DATABASE_URL")
+    if args.offline_source is None and os.getenv("ENVIRONMENT") == "test":
+        raise RuntimeError("Test runs require an explicit offline SQLite source.")
+    db_url = None if args.offline_source is not None else args.db_url or os.getenv("DATABASE_URL")
+    source = args.offline_source or SQLITE_DB_PATH
+    if args.offline_source is not None and not source.is_file():
+        print("[ERROR] Offline source database is missing.")
+        return 1
     print("=" * 60)
     print("LocalLens Database Migration: SQLite -> PostgreSQL")
     print("=" * 60)
     print(f"Dry Run: {args.dry_run}")
-    print(f"Target Database: {mask_connection_string(db_url)}")
-    print(f"SQLite Source: {SQLITE_DB_PATH} (exists: {SQLITE_DB_PATH.exists()})")
+    print("Target Database: PostgreSQL" if db_url else "Target Database: offline")
+    print(f"SQLite Source exists: {source.exists()}")
     print(f"Migration Schema: {MIGRATION_SQL_PATH} (exists: {MIGRATION_SQL_PATH.exists()})")
     print("-" * 60)
 
@@ -209,8 +210,8 @@ def run_migration(cli_args=None):
             statements = [s.strip() for s in schema_sql.split(";") if s.strip()]
             print(f"[DRY-RUN] Schema defines {len(statements)} DDL statements in {MIGRATION_SQL_PATH.name}.")
 
-            if SQLITE_DB_PATH.exists():
-                conn_sq = sqlite3.connect(SQLITE_DB_PATH)
+            if source.exists():
+                conn_sq = sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)
                 conn_sq.row_factory = sqlite3.Row
                 cur_sq = conn_sq.cursor()
                 cur_sq.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';")
@@ -227,7 +228,7 @@ def run_migration(cli_args=None):
             print("[DRY-RUN] Preflight validation passed successfully. Set DATABASE_URL to execute migration.")
             return 0
         else:
-            print("To migrate to PostgreSQL / Supabase, set DATABASE_URL in .env or pass --db-url.")
+            print("To migrate to PostgreSQL (Neon Serverless), set DATABASE_URL in .env or pass --db-url.")
             return 0
 
     # Test psycopg2 import
@@ -243,10 +244,14 @@ def run_migration(cli_args=None):
         conn_pg = psycopg2.connect(db_url)
         conn_pg.autocommit = False
         print("[OK] Successfully connected to PostgreSQL target.")
-    except Exception as e:
-        print(f"\n[ERROR] Could not connect to PostgreSQL target: {e}")
+    except Exception:
+        print("\n[ERROR] Could not connect to PostgreSQL target.")
         return 1
 
+    return _run_connected_migration(conn_pg, args.dry_run)
+
+
+def _run_connected_migration(conn_pg, dry_run: bool):
     try:
         cur_pg = conn_pg.cursor()
 
@@ -257,7 +262,7 @@ def run_migration(cli_args=None):
             for t, cnt in populated:
                 print(f"  - Table '{t}' already contains {cnt} records.")
             print("To prevent accidental overwrites or duplicate errors, the migration utility will not run against a populated database.")
-            print("If you intend to re-migrate, you must explicitly clean or truncate the target tables manually.")
+            print("Use an empty target for a new migration.")
             return 1
 
         # Step 2: Schema Migration
@@ -265,7 +270,7 @@ def run_migration(cli_args=None):
             print(f"[ERROR] Migration SQL file not found at {MIGRATION_SQL_PATH}")
             return 1
 
-        if args.dry_run:
+        if dry_run:
             print("[DRY-RUN] Would apply migration SQL schema statements:")
             with open(MIGRATION_SQL_PATH, "r", encoding="utf-8") as f:
                 schema_sql = f.read()
@@ -282,7 +287,7 @@ def run_migration(cli_args=None):
 
         # Step 3: Migrate data from SQLite in a single atomic transaction
         if SQLITE_DB_PATH.exists():
-            conn_sq = sqlite3.connect(SQLITE_DB_PATH)
+            conn_sq = sqlite3.connect(SQLITE_DB_PATH.resolve().as_uri() + "?mode=ro", uri=True)
             conn_sq.row_factory = sqlite3.Row
             cur_sq = conn_sq.cursor()
 
@@ -290,7 +295,7 @@ def run_migration(cli_args=None):
             tables = [row["name"] for row in cur_sq.fetchall()]
             ordered_tables = [t for t in TABLE_ORDER if t in tables] + [t for t in tables if t not in TABLE_ORDER]
 
-            if args.dry_run:
+            if dry_run:
                 total_dry = 0
                 for table in ordered_tables:
                     cur_sq.execute(f"SELECT COUNT(*) FROM \"{table}\"")
@@ -313,9 +318,9 @@ def run_migration(cli_args=None):
         print("=" * 60)
         return 0
 
-    except Exception as e:
+    except Exception:
         conn_pg.rollback()
-        print(f"\n[FATAL] Migration failed with error: {e}")
+        print("\n[FATAL] Migration failed. Check the schema and source data.")
         return 1
     finally:
         conn_pg.close()

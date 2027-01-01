@@ -60,6 +60,8 @@ class WaterQualityData(BaseModel):
     water_table_post_monsoon_mbgl: float | None = None
     seasonal_water_table_rise_m: float | None = None
     reporting_year: str | None = None
+    category_year: int | None = None
+    district_year: int | None = None
     assessment_methodology: str | None = None
     mandals_summary: str | None = None
     tds_range_mg_l: str | None = None

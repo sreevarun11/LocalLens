@@ -23,7 +23,7 @@ openaq_aq = OpenAQAirQualityProvider()
 water_provider = DefaultWaterQualityProvider()
 crime_provider = DefaultCrimeProvider()
 safety_provider = TelanganaSafetyProvider()
-routes_provider = GoogleRoutesProvider() if settings.GOOGLE_MAPS_SERVER_KEY else OSRMRouteProvider()
+routes_provider = GoogleRoutesProvider() if settings.ROUTING_PROVIDER == "google" and settings.GOOGLE_MAPS_SERVER_KEY else OSRMRouteProvider()
 
 @router.get("/places", response_model=ModuleResult[PlacesData])
 async def get_places(
@@ -32,36 +32,14 @@ async def get_places(
     radius_m: int = Query(1500, ge=300, le=5000),
     categories: list[str] | None = Query(None)
 ):
-    # If Google Maps server key is set, try live Google Places
+    if telangana_places.is_point_in_telangana(lat, lng) and telangana_places.is_available():
+        local = await telangana_places.get_nearby_places(lat, lng, radius_m, categories)
+        if local.status != "error":
+            return local
     if settings.GOOGLE_MAPS_SERVER_KEY:
-        res = await google_places.get_nearby_places(lat, lng, radius_m, categories)
-        if res.status != "error":
-            return res
-
-    # 1. Primary provider for Telangana state searches: Local indexed SQLite R*Tree
-    if telangana_places.is_point_in_telangana(lat, lng):
-        if telangana_places.is_available():
-            return await telangana_places.get_nearby_places(lat, lng, radius_m, categories)
-        else:
-            return ModuleResult[PlacesData](
-                module="places",
-                status="unavailable",
-                provenance_kind="map_listing",
-                data=PlacesData(
-                    places=[],
-                    counts_by_category={},
-                    radius_m=radius_m,
-                    cap_reached=False,
-                    total_found=0,
-                    displayed_count=0
-                ),
-                sources=[],
-                coverage=Coverage(granularity="unknown", radius_m=radius_m, result_count=0),
-                message="Telangana local places database is unavailable or not found.",
-                limitations=["Dataset file missing or uninitialized. Run scripts/build_telangana_places_db.py to generate."]
-            )
-
-    # 2. Storable / open provider fallback for out-of-state coordinates
+        google = await google_places.get_nearby_places(lat, lng, radius_m, categories)
+        if google.status != "error":
+            return google
     return await overpass_places.get_nearby_places(lat, lng, radius_m, categories)
 
 @router.get("/environment", response_model=ModuleResult[AirQualityData])

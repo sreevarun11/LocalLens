@@ -12,7 +12,7 @@ import {
 
 // Normalize API_BASE so both relative '/api' (via Vite proxy) and full host URLs work
 const rawBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
-const API_BASE = rawBase.endsWith('/api') ? rawBase : `${rawBase.replace(/\/$/, '')}/api`;
+const API_BASE = `${rawBase.replace(/\/+$/, '').replace(/\/api$/, '')}/api`;
 
 const getAuthHeaders = (): Record<string, string> => {
   const token = localStorage.getItem('locallens_token');
@@ -40,6 +40,18 @@ function setCached(key: string, data: any): void {
   queryCache.set(key, { data, expiry: Date.now() + CACHE_TTL_MS });
 }
 
+async function fetchReportPdf(reportId: string, inline = false): Promise<Blob> {
+  const url = `${API_BASE}/reports/${encodeURIComponent(reportId)}/pdf${inline ? '?inline=true' : ''}`;
+  const res = await fetch(url, { headers: getAuthHeaders(), cache: 'no-store' });
+  if (res.status === 401) throw new Error('Sign in again to access this report.');
+  if (!res.ok || res.headers.get('content-type')?.split(';')[0] !== 'application/pdf') {
+    throw new Error('This report is unavailable. Check your account and try again.');
+  }
+  return res.blob();
+}
+
+export const isPostalQuery = (query: string) => /^(?:PIN\s*)?[1-9]\d{5}$/i.test(query.trim());
+
 export const api = {
   // --- Auth & Account ---
   async register(usernameOrEmail: string, password: string, displayName?: string, email?: string) {
@@ -62,6 +74,32 @@ export const api = {
       throw new Error(err.error?.message || err.detail || 'Registration failed');
     }
     return await res.json();
+  },
+
+  async loginWithGoogle(credential: string, currentPassword?: string) {
+    const res = await fetch(`${API_BASE}/auth/google`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ credential, current_password: currentPassword, client_id: import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim() })
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      const code = body?.error?.code;
+      const known = ['GOOGLE_CONFIG', 'GOOGLE_KEYS', 'GOOGLE_TOKEN', 'GOOGLE_LINK',
+        'GOOGLE_PROOF', 'GOOGLE_CONFLICT', 'GOOGLE_SCHEMA', 'GOOGLE_ACCOUNT', 'GOOGLE_SESSION'];
+      const message = known.includes(code) && typeof body.error.message === 'string' ? body.error.message
+        : res.status === 429 ? 'Too many attempts. Try again in a minute.'
+        : res.status === 401 ? 'Google sign-in could not be verified. Start again with Google.'
+        : res.status === 422 ? 'The sign-in response was incomplete. Start again with Google.'
+        : res.status === 404 ? 'Google sign-in is missing on this server. Check the site configuration.'
+        : 'The sign-in service is unavailable. Try again later.';
+      throw Object.assign(new Error(message), {status: res.status, code});
+    }
+    const session = await res.json().catch(() => null);
+    if (!session?.access_token || !session?.user?.id) {
+      throw Object.assign(new Error('No LocalLens session was returned. Check the API connection.'), {status: 502});
+    }
+    return session;
   },
 
   async login(usernameOrEmail: string, password: string) {
@@ -136,14 +174,6 @@ export const api = {
     return await res.json();
   },
 
-  async forgotPassword(_emailOrUsername: string) {
-    return { status: 'ok', message: `Please use your single-use recovery code to reset your password.` };
-  },
-
-  async resetPassword(_password: string) {
-    return { status: 'ok', message: 'Password updated successfully' };
-  },
-
   async logout() {
     try {
       await fetch(`${API_BASE}/auth/logout`, {
@@ -172,7 +202,7 @@ export const api = {
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      throw new Error(err.error?.message || err.detail || 'Failed to create payment order');
+      throw Object.assign(new Error(err.error?.message || err.detail || 'Failed to create payment order'), {status: res.status});
     }
     return await res.json();
   },
@@ -219,16 +249,6 @@ export const api = {
     return await res.json();
   },
 
-  async addCredits(amount: number = 1, paymentMethod: string = 'simulation') {
-    const res = await fetch(`${API_BASE}/credits/add`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-      body: JSON.stringify({ amount, payment_method: paymentMethod })
-    });
-    if (!res.ok) throw new Error('Failed to add credits');
-    return await res.json();
-  },
-
   // --- User Preferences ---
   async getPreferences() {
     const res = await fetch(`${API_BASE}/preferences`, {
@@ -257,7 +277,7 @@ export const api = {
     const res = await fetch(`${API_BASE}/search-history`, {
       headers: { ...getAuthHeaders() }
     });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error('Unable to load search history.');
     return await res.json();
   },
 
@@ -283,15 +303,15 @@ export const api = {
     const res = await fetch(`${API_BASE}/saved-locations`, {
       headers: { ...getAuthHeaders() }
     });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error('Unable to load saved locations.');
     return await res.json();
   },
 
-  async addSavedLocation(localityName: string, lat: number, lng: number, label?: string, notes?: string) {
+  async addSavedLocation(localityName: string, lat: number, lng: number, label?: string, notes?: string, postal_place_id?: string, radius_m?: number) {
     const res = await fetch(`${API_BASE}/saved-locations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
-      body: JSON.stringify({ locality_name: localityName, lat, lng, label, notes })
+      body: JSON.stringify({ locality_name: localityName, lat, lng, label, notes, postal_place_id, radius_m })
     });
     if (!res.ok) throw new Error('Failed to save location');
     return await res.json();
@@ -305,6 +325,15 @@ export const api = {
     });
     if (!res.ok) throw new Error('Failed to update saved location');
     return await res.json();
+  },
+
+  async updateVisit(id: string, completed: string[]) {
+    const res = await fetch(`${API_BASE}/saved-locations/${id}/visit`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      body: JSON.stringify({completed}),
+    });
+    if (!res.ok) throw new Error('Could not save your visit checklist.');
+    return res.json();
   },
 
   async deleteSavedLocation(id: string) {
@@ -344,7 +373,7 @@ export const api = {
     const res = await fetch(`${API_BASE}/reports`, {
       headers: { ...getAuthHeaders() }
     });
-    if (!res.ok) return [];
+    if (!res.ok) throw new Error('Unable to load report history.');
     return await res.json();
   },
 
@@ -356,19 +385,25 @@ export const api = {
     return await res.json();
   },
 
-  getPdfUrl(reportId: string, inline: boolean = false): string {
-    return `${API_BASE}/reports/${reportId}/pdf${inline ? '?inline=true' : ''}`;
+  async previewReportPdf(reportId: string): Promise<void> {
+    // Reserve the tab during the click, before the authenticated request.
+    const tab = window.open('about:blank', '_blank');
+    if (!tab) throw new Error('Allow pop-ups to preview this report or choose Download PDF.');
+    tab.opener = null;
+    try {
+      const blob = await fetchReportPdf(reportId, true);
+      if (tab.closed) return;
+      const url = URL.createObjectURL(blob);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      tab.location.replace(url);
+    } catch (error) {
+      tab.close();
+      throw error;
+    }
   },
 
   async downloadReportPdf(reportId: string, filename?: string): Promise<void> {
-    const url = `${API_BASE}/reports/${reportId}/pdf`;
-    const res = await fetch(url, {
-      headers: { ...getAuthHeaders() }
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to download report PDF (HTTP ${res.status})`);
-    }
-    const blob = await res.blob();
+    const blob = await fetchReportPdf(reportId);
     const downloadUrl = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = downloadUrl;
@@ -380,26 +415,35 @@ export const api = {
   },
 
   async getPublicVerification(reportId: string) {
-    const res = await fetch(`${API_BASE}/reports/verify/${reportId}`);
-    if (!res.ok) throw new Error('Verification failed: report not found');
+    const res = await fetch(`${API_BASE}/reports/verify/${encodeURIComponent(reportId)}`);
+    if (!res.ok) throw Object.assign(new Error('Report lookup failed.'), { status: res.status });
     return await res.json();
   },
 
   // --- Location & Search ---
+  async resolveSearchLink(query: string, signal?: AbortSignal): Promise<LocationDetails | null> {
+    const choices = await api.getAutocomplete(query, undefined, signal);
+    if (!choices.length || (isPostalQuery(query) && choices.length > 1)) return null;
+    return api.getLocationDetails(choices[0].place_id);
+  },
+
   async getAutocomplete(query: string, sessionToken?: string, signal?: AbortSignal): Promise<AutocompletePrediction[]> {
     if (!query || query.trim().length < 2) return [];
     const params = new URLSearchParams({ query: query.trim() });
     if (sessionToken) params.append('session_token', sessionToken);
     
-    try {
-      const res = await fetch(`${API_BASE}/location/autocomplete?${params.toString()}`, { signal });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.json();
-    } catch (e: any) {
-      if (e.name === 'AbortError') return [];
-      console.error('Autocomplete fetch error:', e);
-      return [];
-    }
+    const timeout = AbortSignal.timeout(10000);
+    const res = await fetch(`${API_BASE}/location/autocomplete?${params}`, {
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    if (!res.ok) throw new Error(res.status === 504 ? 'timeout' : 'unavailable');
+    return res.json();
+  },
+
+  async districtPlaces(district: string, signal: AbortSignal): Promise<LocationDetails[]> {
+    const res = await fetch(`${API_BASE}/location/district?${new URLSearchParams({district})}`, {signal});
+    if (!res.ok) throw new Error('District listings unavailable.');
+    return res.json();
   },
 
   async getLocationDetails(placeId: string, sessionToken?: string): Promise<LocationDetails> {
@@ -439,7 +483,7 @@ export const api = {
     signal?: AbortSignal,
     bypassCache?: boolean
   ): Promise<ModuleResult<PlacesData>> {
-    const cacheKey = `places_${lat.toFixed(4)}_${lng.toFixed(4)}_${radiusM}_${(categories || []).sort().join(',')}`;
+    const cacheKey = `places_${lat}_${lng}_${radiusM}_${(categories || []).sort().join(',')}`;
     if (!bypassCache) {
       const cached = getCached<ModuleResult<PlacesData>>(cacheKey);
       if (cached) return cached;
@@ -461,7 +505,7 @@ export const api = {
   },
 
   async getEnvironment(lat: number, lng: number, signal?: AbortSignal): Promise<ModuleResult<AirQualityData>> {
-    const cacheKey = `env_${lat.toFixed(4)}_${lng.toFixed(4)}`;
+    const cacheKey = `env_${lat}_${lng}`;
     const cached = getCached<ModuleResult<AirQualityData>>(cacheKey);
     if (cached) return cached;
 
@@ -485,13 +529,6 @@ export const api = {
     const params = new URLSearchParams({ lat: lat.toString(), lng: lng.toString(), radius_m: radiusM.toString() });
     const res = await fetch(`${API_BASE}/modules/crime?${params.toString()}`, { signal });
     if (!res.ok) throw new Error(`Crime & safety fetch failed: HTTP ${res.status}`);
-    return await res.json();
-  },
-
-  async getSafety(lat: number, lng: number, radiusM: number = 3000, signal?: AbortSignal): Promise<ModuleResult<SafetyAndCrimeData>> {
-    const params = new URLSearchParams({ lat: lat.toString(), lng: lng.toString(), radius_m: radiusM.toString() });
-    const res = await fetch(`${API_BASE}/modules/safety?${params.toString()}`, { signal });
-    if (!res.ok) throw new Error(`Safety fetch failed: HTTP ${res.status}`);
     return await res.json();
   },
 
@@ -524,7 +561,7 @@ export const api = {
   async getAISummary(payload: any, signal?: AbortSignal): Promise<any> {
     const res = await fetch(`${API_BASE}/ai/summarize`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
       body: JSON.stringify(payload),
       signal
     });
@@ -550,6 +587,7 @@ export const api = {
 
   async getProviderHealth() {
     const res = await fetch(`${API_BASE}/health/providers`);
+    if (!res.ok) throw new Error('Provider configuration unavailable.');
     return await res.json();
   }
 };

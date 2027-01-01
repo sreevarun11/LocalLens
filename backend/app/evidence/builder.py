@@ -10,6 +10,9 @@ from backend.app.schemas.base import (
 from backend.app.schemas.location import PlacesData
 from backend.app.schemas.modules import AirQualityData, WaterQualityData, CrimeData, SafetyAndCrimeData, CommuteData
 
+from backend.app.evidence.coverage import surveyed, place_metrics
+
+
 class EvidenceBuilder:
     """
     Pure, deterministic builder converting raw ModuleResults into structured EvidenceItems and Gaps.
@@ -31,17 +34,23 @@ class EvidenceBuilder:
         now = datetime.utcnow()
 
         # 1. Process Places Evidence
-        if places_res and places_res.data and places_res.status in ["available", "limited"]:
+        if surveyed(places_res):
             places = places_res.data.places
             source = places_res.sources[0] if places_res.sources else DataSourceInfo(name="Places Provider")
 
             # Group places by category
-            categories = ["healthcare", "education", "safety_infrastructure", "daily_life", "transport", "lifestyle"]
+            categories = ["healthcare", "education", "safety_infrastructure", "daily_life", "transport", "lifestyle", "parks"]
             for cat in categories:
+                if not surveyed(places_res, cat):
+                    continue
                 cat_title = cat.replace('_', ' ').title()
-                cat_places = [p for p in places if p.category == cat]
-                # Nearest distance item
-                nearest_dist = cat_places[0].distance_m if cat_places else None
+                cat_places = sorted((p for p in places if p.category == cat or
+                                     (cat == "parks" and p.subcategory == "park")), key=lambda p: p.distance_m)
+                nearest_dist, count_total, lower_bound = place_metrics(places_res, cat)
+                if count_total is None:
+                    gaps.append(EvidenceGap(module=cat, reason="Provider limit prevents an accurate count.",
+                                            granularity_needed="nearby_place", status="limited"))
+                    continue
                 nearest_entities = [
                     EvidenceEntity(
                         name=p.name,
@@ -56,7 +65,7 @@ class EvidenceBuilder:
                 nearest_finding = (
                     f"Nearest {cat_title.lower()} is located {nearest_dist}m straight-line distance."
                     if nearest_dist is not None
-                    else f"No {cat_title.lower()} recorded within {places_res.coverage.radius_m}m survey radius."
+                    else f"Nearest {cat_title.lower()} distance unavailable for this survey."
                 )
 
                 items.append(EvidenceItem(
@@ -69,14 +78,14 @@ class EvidenceBuilder:
                     value=nearest_dist,
                     unit="meters",
                     status="available" if nearest_dist is not None else "limited",
-                    radius_m=places_res.coverage.radius_m,
-                    result_cap_reached=places_res.coverage.result_cap_reached,
+                    radius_m=places_res.data.radius_m,
+                    result_cap_reached=lower_bound,
                     entities=nearest_entities,
                     provenance_kind=places_res.provenance_kind,
                     granularity="exact_place" if nearest_dist is not None else "nearby_place",
                     source=source,
                     fetched_at=places_res.fetched_at,
-                    reporting_period="Live OpenStreetMap snapshot",
+                    reporting_period="Mapped listings at retrieval",
                     geographic_resolution="exact_place" if nearest_dist is not None else "nearby_place",
                     data_kind="map_listing",
                     limitations=places_res.limitations or ["Straight-line distance; actual street walking/driving paths may differ.", "OpenStreetMap community mapping completeness."]
@@ -85,89 +94,86 @@ class EvidenceBuilder:
                 # Ring counts (500m, 1000m, 1500m)
                 count_500 = len([p for p in cat_places if p.distance_m <= 500])
                 count_1000 = len([p for p in cat_places if p.distance_m <= 1000])
-                # Full total count from counts_by_category if available, otherwise len(cat_places)
-                if places_res.data.counts_by_category and cat in places_res.data.counts_by_category:
-                    count_total = places_res.data.counts_by_category[cat]
-                else:
-                    count_total = len(cat_places)
 
                 items.append(EvidenceItem(
                     id=f"{locality_key}:{cat}:count_within_radius",
                     locality_key=locality_key,
                     module=cat,
                     metric="count_within_radius",
-                    title=f"{cat_title} Count (≤{places_res.coverage.radius_m}m)",
-                    finding=f"Identified {count_total} {cat_title.lower()} within {places_res.coverage.radius_m}m survey radius.",
+                    title=f"{cat_title} Count (≤{places_res.data.radius_m}m)",
+                    finding=f"Identified {'at least ' if lower_bound else ''}{count_total} {cat_title.lower()} within {places_res.data.radius_m}m survey radius.",
                     value=count_total,
                     unit="listings",
-                    status="available" if count_total > 0 else "limited",
-                    radius_m=places_res.coverage.radius_m,
-                    result_cap_reached=places_res.coverage.result_cap_reached,
+                    status="available" if count_total > 0 and not lower_bound else "limited",
+                    radius_m=places_res.data.radius_m,
+                    result_cap_reached=lower_bound,
                     entities=nearest_entities,
                     provenance_kind=places_res.provenance_kind,
                     granularity="nearby_place",
                     source=source,
                     fetched_at=places_res.fetched_at,
-                    reporting_period="Live OpenStreetMap snapshot",
+                    reporting_period="Mapped listings at retrieval",
                     geographic_resolution="nearby_place",
                     data_kind="map_listing",
                     limitations=places_res.limitations or ["Straight-line radius survey; subject to open contributor mapping density."]
                 ))
 
-                items.append(EvidenceItem(
-                    id=f"{locality_key}:{cat}:ring_500m_count",
-                    locality_key=locality_key,
-                    module=cat,
-                    metric="ring_500m_count",
-                    title=f"{cat_title} (≤500m Ring)",
-                    finding=f"{count_500} {cat_title.lower()} within 500m pedestrian radius.",
-                    value=count_500,
-                    unit="listings",
-                    status="available",
-                    radius_m=500,
-                    result_cap_reached=False,
-                    entities=nearest_entities,
-                    provenance_kind=places_res.provenance_kind,
-                    granularity="nearby_place",
-                    source=source,
-                    fetched_at=places_res.fetched_at,
-                    reporting_period="Live OpenStreetMap snapshot",
-                    geographic_resolution="nearby_place",
-                    data_kind="map_listing",
-                    limitations=places_res.limitations
-                ))
+                if places_res.data.radius_m >= 500 and not places_res.data.cap_reached and not places_res.coverage.result_cap_reached:
+                    items.append(EvidenceItem(
+                        id=f"{locality_key}:{cat}:ring_500m_count",
+                        locality_key=locality_key,
+                        module=cat,
+                        metric="ring_500m_count",
+                        title=f"{cat_title} (≤500m Ring)",
+                        finding=f"{count_500} {cat_title.lower()} within 500m straight-line radius.",
+                        value=count_500,
+                        unit="listings",
+                        status="available",
+                        radius_m=500,
+                        result_cap_reached=False,
+                        entities=nearest_entities,
+                        provenance_kind=places_res.provenance_kind,
+                        granularity="nearby_place",
+                        source=source,
+                        fetched_at=places_res.fetched_at,
+                        reporting_period="Mapped listings at retrieval",
+                        geographic_resolution="nearby_place",
+                        data_kind="map_listing",
+                        limitations=places_res.limitations
+                    ))
 
-                items.append(EvidenceItem(
-                    id=f"{locality_key}:{cat}:ring_1000m_count",
-                    locality_key=locality_key,
-                    module=cat,
-                    metric="ring_1000m_count",
-                    title=f"{cat_title} (≤1000m Ring)",
-                    finding=f"{count_1000} {cat_title.lower()} within 1000m radius.",
-                    value=count_1000,
-                    unit="listings",
-                    status="available",
-                    radius_m=1000,
-                    result_cap_reached=False,
-                    entities=nearest_entities,
-                    provenance_kind=places_res.provenance_kind,
-                    granularity="nearby_place",
-                    source=source,
-                    fetched_at=places_res.fetched_at,
-                    reporting_period="Live OpenStreetMap snapshot",
-                    geographic_resolution="nearby_place",
-                    data_kind="map_listing",
-                    limitations=places_res.limitations
-                ))
+                if places_res.data.radius_m >= 1000 and not places_res.data.cap_reached and not places_res.coverage.result_cap_reached:
+                    items.append(EvidenceItem(
+                        id=f"{locality_key}:{cat}:ring_1000m_count",
+                        locality_key=locality_key,
+                        module=cat,
+                        metric="ring_1000m_count",
+                        title=f"{cat_title} (≤1000m Ring)",
+                        finding=f"{count_1000} {cat_title.lower()} within 1000m radius.",
+                        value=count_1000,
+                        unit="listings",
+                        status="available",
+                        radius_m=1000,
+                        result_cap_reached=False,
+                        entities=nearest_entities,
+                        provenance_kind=places_res.provenance_kind,
+                        granularity="nearby_place",
+                        source=source,
+                        fetched_at=places_res.fetched_at,
+                        reporting_period="Mapped listings at retrieval",
+                        geographic_resolution="nearby_place",
+                        data_kind="map_listing",
+                        limitations=places_res.limitations
+                    ))
 
                 # Transparent mapping gap if no records were found in this category
                 if count_total == 0:
                     gaps.append(EvidenceGap(
                         module=cat,
                         status="limited",
-                        available_facts=f"Survey completed within {places_res.coverage.radius_m}m radius.",
-                        missing_data=f"No matching {cat.replace('_', ' ')} records found in OpenStreetMap data within {places_res.coverage.radius_m}m survey radius.",
-                        reason=f"No matching records found in OpenStreetMap data within {places_res.coverage.radius_m}m survey radius; this indicates a mapping data gap, not physical absence.",
+                        available_facts=f"Survey completed within {places_res.data.radius_m}m radius.",
+                        missing_data=f"No matching {cat.replace('_', ' ')} records found in {source.name} within {places_res.data.radius_m}m survey radius.",
+                        reason=f"No matching records found in {source.name} within {places_res.data.radius_m}m survey radius; this indicates a mapping data gap, not physical absence.",
                         granularity_needed="exact_place"
                     ))
         else:
@@ -187,7 +193,9 @@ class EvidenceBuilder:
             env_data = env_res.data
             source = env_res.sources[0] if env_res.sources else DataSourceInfo(name="Open-Meteo Air Quality")
             rep_period = env_res.measured_at.strftime("%Y-%m-%d %H:%M UTC") if env_res.measured_at else "Current model forecast"
-            geo_res = f"{env_data.model_grid_resolution_km or 11} km atmospheric grid" if env_res.provenance_kind == "modeled_estimate" else "monitoring_station"
+            geo_res = "monitoring_station"
+            if env_res.provenance_kind == "modeled_estimate":
+                geo_res = f"{env_data.model_grid_resolution_km:g} km atmospheric grid" if env_data.model_grid_resolution_km else "Regional atmospheric grid"
 
             if env_data.aqi is not None:
                 items.append(EvidenceItem(
@@ -209,7 +217,7 @@ class EvidenceBuilder:
                     reporting_period=rep_period,
                     geographic_resolution=geo_res,
                     data_kind=env_res.provenance_kind,
-                    limitations=env_res.limitations or ["European CAMS atmospheric model grid estimate (~11 km resolution), not an on-site property sensor."]
+                    limitations=env_res.limitations or ["Air quality may differ at the property."]
                 ))
             if env_data.pm25 is not None:
                 items.append(EvidenceItem(
@@ -269,10 +277,9 @@ class EvidenceBuilder:
                     entities=[],
                     provenance_kind="modeled_estimate",
                     granularity="grid_forecast",
-                    source=source,
+                    source=env_res.sources[-1] if env_res.sources else source,
                     fetched_at=env_res.fetched_at,
-                    measured_at=env_res.measured_at,
-                    reporting_period=rep_period,
+                    reporting_period=(env_data.weather.forecast_time if env_data.weather else None) or "Forecast time unavailable",
                     geographic_resolution="grid_forecast",
                     data_kind="weather_forecast",
                     limitations=["Numerical weather model forecast"]
@@ -292,7 +299,7 @@ class EvidenceBuilder:
         if water_res and water_res.data and water_res.status in ["available", "limited"]:
             w_data = water_res.data
             source = water_res.sources[0] if water_res.sources else DataSourceInfo(name="Central Ground Water Board (CGWB) & Ground Water Department, Govt. of Telangana")
-            rep_year = w_data.reporting_year or "Assessment Year 2022"
+            rep_year = w_data.reporting_year
             geo_res = w_data.geographic_resolution or (f"Mandal ({w_data.mandal_name})" if w_data.data_level == "mandal" else f"District ({w_data.district_name})")
 
             if w_data.assessment_category is not None:
@@ -312,7 +319,7 @@ class EvidenceBuilder:
                     source=source,
                     fetched_at=water_res.fetched_at,
                     measured_at=water_res.measured_at,
-                    reporting_period=rep_year,
+                    reporting_period=f"Assessment Year {w_data.category_year}" if w_data.category_year else rep_year,
                     geographic_resolution=geo_res,
                     data_kind="historical_assessment",
                     limitations=water_res.limitations or ["Groundwater assessment categories evaluate regional aquifer recharge vs extraction balances and do NOT certify drinking-water potability.", "Ambient chemistry baseline reflects deep monitoring wells, not municipal tap water."]
@@ -355,7 +362,7 @@ class EvidenceBuilder:
                     entities=[],
                     provenance_kind=water_res.provenance_kind,
                     granularity="district",
-                    source=source,
+                    source=water_res.sources[-1] if water_res.sources else source,
                     fetched_at=water_res.fetched_at,
                     measured_at=water_res.measured_at,
                     reporting_period=rep_year,
@@ -441,7 +448,7 @@ class EvidenceBuilder:
                         granularity="exact_place",
                         source=source_fac,
                         fetched_at=crime_res.fetched_at,
-                        reporting_period="Live OpenStreetMap snapshot",
+                        reporting_period="Mapped listings at retrieval",
                         geographic_resolution="exact_place",
                         data_kind="map_listing",
                         limitations=crime_res.limitations
@@ -473,7 +480,7 @@ class EvidenceBuilder:
                         granularity="exact_place",
                         source=source_fac,
                         fetched_at=crime_res.fetched_at,
-                        reporting_period="Live OpenStreetMap snapshot",
+                        reporting_period="Mapped listings at retrieval",
                         geographic_resolution="exact_place",
                         data_kind="map_listing",
                         limitations=crime_res.limitations
@@ -550,7 +557,7 @@ class EvidenceBuilder:
                         module="commute",
                         metric=f"{mode_key}_duration_min",
                         title=f"{mode_key.title()} Commute Duration",
-                        finding=f"Estimated {mode_key} duration: {mode_val.duration_min} mins via road network",
+                        finding=(f"Walking pace estimate over driving roads, {mode_val.duration_min} mins at 4.5 km/h" if mode_key == "walking" and "OSRM" in mode_val.provider else f"Estimated {mode_key} duration: {mode_val.duration_min} mins via road network"),
                         value=mode_val.duration_min,
                         unit="minutes",
                         status="available",
@@ -559,7 +566,7 @@ class EvidenceBuilder:
                         granularity="exact_place",
                         source=source,
                         fetched_at=commute_res.fetched_at,
-                        reporting_period="Real-time OSRM network calculation",
+                        reporting_period="Route calculation at retrieval",
                         geographic_resolution="exact_place",
                         data_kind="road_network_estimate",
                         limitations=mode_val.limitations or commute_res.limitations or ["OSRM road-network routing estimate without live traffic congestion or traffic signal delays"]
@@ -580,7 +587,7 @@ class EvidenceBuilder:
                         granularity="exact_place",
                         source=source,
                         fetched_at=commute_res.fetched_at,
-                        reporting_period="Real-time OSRM network calculation",
+                        reporting_period="Route calculation at retrieval",
                         geographic_resolution="exact_place",
                         data_kind="road_network_estimate",
                         limitations=mode_val.limitations or commute_res.limitations or ["OSRM road-network routing estimate"]

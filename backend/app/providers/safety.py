@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 from shapely.geometry import shape, Point
 
-from backend.app.config import settings
+from backend.app.config import settings, resolve_project_path
 from backend.app.schemas.base import ModuleResult, DataSourceInfo, Coverage
 from backend.app.schemas.modules import (
     SafetyFacility,
@@ -125,9 +125,9 @@ class TelanganaSafetyProvider(CrimeProvider):
         data_dir = os.path.join(base_dir, "data")
 
         if db_path:
-            self.db_path = db_path
+            self.db_path = resolve_project_path(db_path)
         elif getattr(settings, "TELANGANA_PLACES_DB_PATH", None):
-            self.db_path = os.path.abspath(settings.TELANGANA_PLACES_DB_PATH)
+            self.db_path = resolve_project_path(settings.TELANGANA_PLACES_DB_PATH)
         else:
             self.db_path = os.path.join(data_dir, "telangana_places.db")
 
@@ -189,7 +189,7 @@ class TelanganaSafetyProvider(CrimeProvider):
                     if dname and geom:
                         self._district_polygons.append((dname, shape(geom)))
             except Exception as e:
-                logger.error(f"Failed to load telangana_districts.geojson for jurisdiction matching: {e}")
+                logger.error(f"Failed to load telangana_districts.geojson for jurisdiction matching ({type(e).__name__})")
         self._polygons_loaded = True
 
     def _resolve_district_name(self, lat: float, lng: float) -> str | None:
@@ -426,7 +426,7 @@ class TelanganaSafetyProvider(CrimeProvider):
         try:
             facilities = self._query_nearby_safety_facilities(lat, lng, radius_m=radius_m)
         except Exception as e:
-            logger.error(f"Failed to query safety infrastructure from {self.db_path}: {e}")
+            logger.error(f"Failed to query safety infrastructure from {self.db_path} ({type(e).__name__})")
             return ModuleResult[SafetyAndCrimeData](
                 module="crime",
                 status="error",

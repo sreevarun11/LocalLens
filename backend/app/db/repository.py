@@ -1,13 +1,69 @@
 import json
 import uuid
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from backend.app.config import settings
-from backend.app.db.local_db import get_connection, hash_password, verify_password
+from backend.app.db.local_db import get_connection, hash_password, verify_password, PostgresConnectionWrapper
 from backend.app.auth.argon2_utils import generate_recovery_codes, verify_recovery_code, hash_secret
 
 logger = logging.getLogger(__name__)
+
+
+class GoogleLinkRequired(Exception):
+    """Only the owner of the matching local account may link it."""
+
+
+class GoogleIdentityConflict(Exception):
+    """The verified identity cannot be used for this account."""
+
+
+def _lock_identity(conn, cursor, email: str, subject: str | None = None):
+    if isinstance(conn, PostgresConnectionWrapper):
+        if subject:
+            cursor.execute("SELECT pg_advisory_xact_lock(1, hashtext(?))", (subject,))
+        cursor.execute("SELECT pg_advisory_xact_lock(2, hashtext(?))", (email,))
+    else:
+        cursor.execute("BEGIN IMMEDIATE")
+
+
+def _create_account_rows(cursor, user_id: str, name: str, now: str, verified: bool):
+    cursor.execute(
+        "INSERT INTO profiles (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        (user_id, name, now, now),
+    )
+    cursor.execute(
+        """INSERT INTO user_preferences
+           (id, user_id, default_profile, default_priorities, distance_preferences, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (str(uuid.uuid4()), user_id, "family",
+         json.dumps(["education", "healthcare", "transport", "daily_life"]), json.dumps([]), now),
+    )
+    cursor.execute(
+        "INSERT INTO report_credits (id, user_id, credits_remaining, credits_used, updated_at) VALUES (?, ?, ?, 0, ?)",
+        (str(uuid.uuid4()), user_id, 3 if verified else 0, now),
+    )
+
+
+class InsufficientReportCredits(Exception):
+    """The report cannot be saved because no credit is available."""
+
+
+def _consume_report_credit(cursor, user_id: str) -> int:
+    # The condition is checked while holding the balance row's write lock.
+    cursor.execute(
+        """UPDATE report_credits
+           SET credits_remaining = credits_remaining - 1,
+               credits_used = credits_used + 1, updated_at = ?
+           WHERE user_id = ? AND credits_remaining > 0
+           RETURNING credits_remaining""",
+        (datetime.utcnow().isoformat(), user_id),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise InsufficientReportCredits
+    return row[0]
+
 
 class Repository:
     """
@@ -62,12 +118,13 @@ class Repository:
         now = datetime.utcnow().isoformat()
 
         try:
-            # Check for existing username or email
+            if clean_email:
+                _lock_identity(conn, cursor, clean_email)
             cursor.execute("SELECT id FROM users WHERE LOWER(username) = ?", (clean_username,))
             if cursor.fetchone():
                 return None
             if clean_email:
-                cursor.execute("SELECT id FROM users WHERE LOWER(email) = ?", (clean_email,))
+                cursor.execute("SELECT id FROM users WHERE LOWER(TRIM(email)) = ?", (clean_email,))
                 if cursor.fetchone():
                     return None
 
@@ -79,21 +136,7 @@ class Repository:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (user_id, target_username, clean_email, pwd_hash, salt, name, bool(is_admin), bool(is_email_verified), now, now)
             )
-            cursor.execute(
-                "INSERT INTO profiles (id, display_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
-                (user_id, name, now, now)
-            )
-            cursor.execute(
-                "INSERT INTO user_preferences (id, user_id, default_profile, default_priorities, distance_preferences, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (str(uuid.uuid4()), user_id, "family", json.dumps(["education", "healthcare", "transport", "daily_life"]), json.dumps([]), now)
-            )
-            
-            # 3 free reports allowance if email verified, 0 if unverified
-            initial_credits = 3 if is_email_verified else 0
-            cursor.execute(
-                "INSERT INTO report_credits (id, user_id, credits_remaining, credits_used, updated_at) VALUES (?, ?, ?, 0, ?)",
-                (str(uuid.uuid4()), user_id, initial_credits, now)
-            )
+            _create_account_rows(cursor, user_id, name, now, is_email_verified)
 
             # Insert hashed recovery codes
             for h_code in hashed_codes:
@@ -121,6 +164,106 @@ class Repository:
             conn.close()
 
     @staticmethod
+    def get_user_by_google_sub(google_sub: str) -> dict[str, Any] | None:
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM users WHERE google_sub = ?", (google_sub,))
+            row = cursor.fetchone()
+            return Repository._serialize_user_row(row) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def create_or_link_google_user(google_sub: str, email: str, display_name: str | None = None,
+                                   current_password: str | None = None) -> dict[str, Any]:
+        """Resolve a verified Google identity under a single write transaction."""
+        email = email.strip().lower()
+        if not email or not google_sub or google_sub != google_sub.strip():
+            raise GoogleIdentityConflict()
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            _lock_identity(conn, cursor, email, google_sub)
+            lock = " FOR UPDATE" if isinstance(conn, PostgresConnectionWrapper) else ""
+            cursor.execute("SELECT * FROM users WHERE google_sub = ?" + lock, (google_sub,))
+            row = cursor.fetchone()
+            if row:
+                # A changed email claim never reassigns the subject or another account.
+                if row["is_admin"]:
+                    raise GoogleIdentityConflict()
+                conn.commit()
+                return Repository._serialize_user_row(row)
+
+            cursor.execute("SELECT * FROM users WHERE LOWER(TRIM(email)) = ?" + lock, (email,))
+            matches = cursor.fetchall()
+            now = datetime.now(timezone.utc).isoformat()
+            if matches:
+                existing = matches[0]
+                if (len(matches) != 1 or existing["is_admin"] or existing["google_sub"] is not None
+                        or existing["auth_provider"] != "local"):
+                    raise GoogleIdentityConflict()
+                if current_password is None:
+                    raise GoogleLinkRequired()
+                if not verify_password(current_password, existing["password_hash"], existing["salt"] or ""):
+                    raise GoogleIdentityConflict()
+                user_id = existing["id"]
+                cursor.execute(
+                    """UPDATE users SET google_sub = ?, auth_provider = 'linked',
+                       is_email_verified = TRUE, updated_at = ?
+                       WHERE id = ? AND google_sub IS NULL AND is_admin = FALSE""",
+                    (google_sub, now, user_id),
+                )
+                if cursor.rowcount != 1:
+                    raise GoogleIdentityConflict()
+                if not existing["is_email_verified"]:
+                    cursor.execute(
+                        """UPDATE report_credits SET credits_remaining = 3, updated_at = ?
+                           WHERE user_id = ? AND credits_remaining = 0 AND credits_used = 0""",
+                        (now, user_id),
+                    )
+            else:
+                if current_password is not None:
+                    raise GoogleIdentityConflict()
+                user_id = str(uuid.uuid4())
+                name = (display_name or "").strip()[:128] or email.split("@")[0][:128]
+                # No password or recovery codes exist for Google-only accounts.
+                # The sentinel satisfies the legacy NOT NULL constraint and cannot validate.
+                cursor.execute(
+                    """INSERT INTO users (id, username, email, password_hash, salt, display_name,
+                       is_admin, is_email_verified, created_at, updated_at, google_sub, auth_provider)
+                       VALUES (?, ?, ?, '!', '', ?, FALSE, TRUE, ?, ?, ?, 'google')""",
+                    (user_id, "g_" + uuid.uuid4().hex, email, name, now, now, google_sub),
+                )
+                _create_account_rows(cursor, user_id, name, now, True)
+            cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
+            user = Repository._serialize_user_row(cursor.fetchone())
+            conn.commit()
+            return user
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _serialize_user_row(row: Any) -> dict[str, Any]:
+        """Normalizes a SQLite Row or psycopg2 DictRow into a user dict without exhausting DictRow.keys() iterators."""
+        row_keys = set(row.keys())
+        return {
+            "id": row["id"],
+            "username": row["username"] if "username" in row_keys and row["username"] else (
+                row["email"].split("@")[0] if "email" in row_keys and row["email"] else "user"
+            ),
+            "email": row["email"] if "email" in row_keys else None,
+            "display_name": row["display_name"] if "display_name" in row_keys else None,
+            "is_admin": bool(row["is_admin"]) if "is_admin" in row_keys and row["is_admin"] is not None else False,
+            "is_email_verified": bool(row["is_email_verified"]) if "is_email_verified" in row_keys else True,
+            "auth_provider": row["auth_provider"] if "auth_provider" in row_keys else "local",
+            "created_at": row["created_at"] if "created_at" in row_keys else None,
+        }
+
+    @staticmethod
     def authenticate_user(username_or_email: str, password: str) -> dict[str, Any] | None:
         conn = get_connection()
         cursor = conn.cursor()
@@ -131,22 +274,12 @@ class Repository:
                 (clean_identifier, clean_identifier)
             )
             row = cursor.fetchone()
-            if not row:
+            if not row or ("auth_provider" in row.keys() and row["auth_provider"] == "google"):
                 return None
-            
-            salt = row["salt"] if "salt" in row.keys() and row["salt"] else ""
+
+            salt = row["salt"] if "salt" in set(row.keys()) and row["salt"] else ""
             if verify_password(password, row["password_hash"], salt):
-                row_keys = row.keys()
-                user_is_admin = bool(row["is_admin"]) if "is_admin" in row_keys and row["is_admin"] is not None else False
-                return {
-                    "id": row["id"],
-                    "username": row["username"] if "username" in row_keys and row["username"] else (row["email"].split("@")[0] if "email" in row_keys and row["email"] else "user"),
-                    "email": row["email"] if "email" in row_keys else None,
-                    "display_name": row["display_name"],
-                    "is_admin": user_is_admin,
-                    "is_email_verified": bool(row["is_email_verified"]) if "is_email_verified" in row_keys else True,
-                    "created_at": row["created_at"]
-                }
+                return Repository._serialize_user_row(row)
             return None
         finally:
             conn.close()
@@ -160,17 +293,7 @@ class Repository:
             row = cursor.fetchone()
             if not row:
                 return None
-            row_keys = row.keys()
-            user_is_admin = bool(row["is_admin"]) if "is_admin" in row_keys and row["is_admin"] is not None else False
-            return {
-                "id": row["id"],
-                "username": row["username"] if "username" in row_keys and row["username"] else (row["email"].split("@")[0] if "email" in row_keys and row["email"] else "user"),
-                "email": row["email"] if "email" in row_keys else None,
-                "display_name": row["display_name"],
-                "is_admin": user_is_admin,
-                "is_email_verified": bool(row["is_email_verified"]) if "is_email_verified" in row_keys else True,
-                "created_at": row["created_at"]
-            }
+            return Repository._serialize_user_row(row)
         finally:
             conn.close()
 
@@ -212,9 +335,9 @@ class Repository:
             cursor.execute("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL", (now, user_id))
             conn.commit()
             return True, "Password reset successfully. All active sessions have been revoked. Please log in with your new password."
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            return False, f"Failed to reset password: {e}"
+            return False, "Failed to reset password."
         finally:
             conn.close()
 
@@ -226,10 +349,12 @@ class Repository:
         conn = get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute("SELECT password_hash, salt FROM users WHERE id = ?", (user_id,))
+            cursor.execute("SELECT * FROM users WHERE id = ?", (user_id,))
             user_row = cursor.fetchone()
             if not user_row:
                 return None, "User not found."
+            if "auth_provider" in user_row.keys() and user_row["auth_provider"] == "google":
+                return None, "Use Google to recover this account."
 
             salt = user_row["salt"] if "salt" in user_row.keys() and user_row["salt"] else ""
             if not verify_password(current_password, user_row["password_hash"], salt):
@@ -246,9 +371,9 @@ class Repository:
                 )
             conn.commit()
             return plain_codes, "Successfully regenerated 10 single-use recovery codes."
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            return None, f"Failed to regenerate recovery codes: {e}"
+            return None, "Failed to regenerate recovery codes."
         finally:
             conn.close()
 
@@ -263,7 +388,11 @@ class Repository:
             row = cursor.fetchone()
             if row:
                 if row["credits_remaining"] == 0 and row["credits_used"] == 0:
-                    cursor.execute("UPDATE report_credits SET credits_remaining = 3, updated_at = ? WHERE user_id = ?", (datetime.utcnow().isoformat(), user_id))
+                    cursor.execute(
+                        """UPDATE report_credits SET credits_remaining = 3, updated_at = ?
+                           WHERE user_id = ? AND credits_remaining = 0 AND credits_used = 0""",
+                        (datetime.utcnow().isoformat(), user_id),
+                    )
             else:
                 cursor.execute(
                     "INSERT INTO report_credits (id, user_id, credits_remaining, credits_used, updated_at) VALUES (?, ?, 3, 0, ?)",
@@ -284,8 +413,8 @@ class Repository:
         try:
             cursor.execute("SELECT credits_remaining, credits_used FROM report_credits WHERE user_id = ?", (user_id,))
             row = cursor.fetchone()
-            if not row:
-                return {"credits_remaining": 0, "credits_used": 0, "can_generate_report": False}
+            if not row or row["credits_remaining"] is None or row["credits_used"] is None:
+                return {"credits_remaining": None, "credits_used": None, "can_generate_report": False}
             rem = row["credits_remaining"]
             used = row["credits_used"]
             return {
@@ -301,15 +430,7 @@ class Repository:
         conn = get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute("SELECT credits_remaining, credits_used FROM report_credits WHERE user_id = ?", (user_id,))
-            row = cursor.fetchone()
-            if not row or row["credits_remaining"] <= 0:
-                return False
-            
-            cursor.execute(
-                "UPDATE report_credits SET credits_remaining = credits_remaining - 1, credits_used = credits_used + 1, updated_at = ? WHERE user_id = ?",
-                (datetime.utcnow().isoformat(), user_id)
-            )
+            _consume_report_credit(cursor, user_id)
             conn.commit()
             return True
         except Exception:
@@ -424,24 +545,56 @@ class Repository:
         cursor = conn.cursor()
         try:
             cursor.execute(
-                "SELECT id, locality_name, lat, lng, label, notes, created_at, updated_at FROM saved_locations WHERE user_id = ? ORDER BY created_at DESC",
-                (user_id,)
-            )
-            rows = cursor.fetchall()
-            return [dict(r) for r in rows]
+                """SELECT id, locality_name, lat, lng, label, notes, created_at, updated_at,
+                          postal_place_id, radius_m, visit_checks
+                   FROM saved_locations WHERE user_id = ? ORDER BY created_at DESC""", (user_id,))
+            saved = [dict(row) for row in cursor.fetchall()]
+            if not saved:
+                return []
+            cursor.execute(
+                """SELECT id, lat, lng, comparison_lat, comparison_lng FROM reports
+                   WHERE user_id = ? ORDER BY created_at DESC""", (user_id,))
+            reports = {}
+            for row in cursor.fetchall():
+                for point in {(row[1], row[2]), (row[3], row[4])}:
+                    if None not in point:
+                        reports.setdefault(point, []).append(row[0])
+            for item in saved:
+                item["visit_checks"] = json.loads(item["visit_checks"])
+                item["report_ids"] = reports.get((item["lat"], item["lng"]), [])
+            return saved
         finally:
             conn.close()
 
     @staticmethod
-    def add_saved_location(user_id: str, locality_name: str, lat: float, lng: float, label: str | None = None, notes: str | None = None) -> dict[str, Any] | None:
+    def add_saved_location(user_id: str, locality_name: str, lat: float, lng: float,
+                           label: str | None = None, notes: str | None = None,
+                           postal_place_id: str | None = None, radius_m: int = 1500) -> dict[str, Any] | None:
         conn = get_connection()
         cursor = conn.cursor()
         item_id = str(uuid.uuid4())
         now = datetime.utcnow().isoformat()
         try:
+            # Serialize saves for one owner. No unique-index rebuild or cleanup of old rows.
+            if isinstance(conn, PostgresConnectionWrapper):
+                cursor.execute("SELECT id FROM users WHERE id = ? FOR UPDATE", (user_id,))
+            else:
+                cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute("""SELECT id, locality_name, lat, lng, label, notes, postal_place_id,
+                                     radius_m, created_at, visit_checks FROM saved_locations
+                              WHERE user_id = ? AND lat = ? AND lng = ? ORDER BY created_at LIMIT 1""",
+                           (user_id, lat, lng))
+            previous = cursor.fetchone()
+            if previous:
+                item = dict(previous)
+                item["visit_checks"] = json.loads(item["visit_checks"])
+                conn.commit()
+                return item
             cursor.execute(
-                "INSERT INTO saved_locations (id, user_id, locality_name, lat, lng, label, notes, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (item_id, user_id, locality_name, lat, lng, label, notes, now, now)
+                """INSERT INTO saved_locations
+                   (id, user_id, locality_name, lat, lng, label, notes, created_at, updated_at, postal_place_id, radius_m)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (item_id, user_id, locality_name, lat, lng, label, notes, now, now, postal_place_id, radius_m)
             )
             conn.commit()
             return {
@@ -451,11 +604,27 @@ class Repository:
                 "lng": lng,
                 "label": label,
                 "notes": notes,
-                "created_at": now
+                "created_at": now,
+                "visit_checks": [],
+                "radius_m": radius_m,
+                "postal_place_id": postal_place_id,
             }
         except Exception:
             conn.rollback()
             return None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_visit_checks(user_id: str, location_id: str, checks: list[str]) -> bool:
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""UPDATE saved_locations SET visit_checks = ?, updated_at = ?
+                              WHERE id = ? AND user_id = ?""",
+                           (json.dumps(checks), datetime.now(timezone.utc).isoformat(), location_id, user_id))
+            conn.commit()
+            return cursor.rowcount == 1
         finally:
             conn.close()
 
@@ -510,13 +679,15 @@ class Repository:
         aggregated_metrics: dict,
         providers_used: list[dict],
         property_context: dict | None = None,
-        report_id: str | None = None
+        report_id: str | None = None,
+        created_at: str | None = None
     ) -> dict[str, Any] | None:
         conn = get_connection()
         cursor = conn.cursor()
         report_id = report_id or str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = created_at or datetime.utcnow().isoformat()
         try:
+            remaining = _consume_report_credit(cursor, user_id)
             cursor.execute("""
                 INSERT INTO reports (
                     id, user_id, title, locality_name, lat, lng,
@@ -571,11 +742,31 @@ class Repository:
                 "verification_hash": verification_hash,
                 "pdf_storage_path": pdf_storage_path,
                 "qr_code_url": qr_code_url,
+                "credits_remaining": remaining,
                 "status": "ready"
             }
-        except Exception as e:
+        except InsufficientReportCredits:
             conn.rollback()
+            raise
+        except Exception:
+            conn.rollback()
+            logger.error("Failed to persist report transaction.")
             return None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def delete_report(report_id: str) -> bool:
+        conn = get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute("DELETE FROM reports WHERE id = ?", (report_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception:
+            conn.rollback()
+            logger.error("Failed to delete report.")
+            return False
         finally:
             conn.close()
 
@@ -645,8 +836,14 @@ class Repository:
         conn = get_connection()
         cursor = conn.cursor()
         try:
+            from backend.app.db.local_db import PostgresConnectionWrapper
+            digest = ("s.aggregated_metrics::json ->> 'pdf_sha256'" if isinstance(conn, PostgresConnectionWrapper)
+                      else "json_extract(s.aggregated_metrics, '$.pdf_sha256')")
             cursor.execute(
-                "SELECT id, title, locality_name, comparison_locality_name, created_at, verification_hash, status FROM reports WHERE id = ?",
+                f"""SELECT r.id, r.title, r.locality_name, r.comparison_locality_name, r.created_at,
+                           r.verification_hash, r.status, {digest} AS pdf_sha256
+                    FROM reports r LEFT JOIN report_data_snapshots s ON s.report_id = r.id
+                    WHERE r.id = ? AND r.status IN ('ready','completed')""",
                 (report_id,)
             )
             row = cursor.fetchone()
@@ -684,7 +881,7 @@ class Repository:
             return None
         if is_admin:
             return report
-        if user_id and report.get("user_id") != user_id:
+        if not user_id or report.get("user_id") != user_id:
             return None
         return report
 
@@ -719,7 +916,14 @@ class Repository:
             row = cursor.fetchone()
             if not row or row["revoked_at"] is not None:
                 return False
-            return row["expires_at"] > datetime.utcnow().isoformat()
+            expires_at = row["expires_at"]
+            if expires_at is None:
+                return False
+            if isinstance(expires_at, str):
+                expires_at = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            return expires_at > datetime.now(timezone.utc)
         finally:
             conn.close()
 
@@ -793,27 +997,20 @@ class Repository:
     @staticmethod
     def provision_admin_user(username: str = "sreevarun", password: str | None = None) -> dict[str, Any] | None:
         """
-        Securely provisions or synchronizes the administrator account on the server side.
-        Guarantees that the account has is_admin=1 in the database.
-        Never allows public registrations to elevate or overwrite admin credentials.
+        Provision a new administrator only. Repeated startup must never promote an
+        existing account or overwrite its credentials.
         """
         clean_username = username.lower().strip()
         conn = get_connection()
         cursor = conn.cursor()
         now = datetime.utcnow().isoformat()
         try:
-            cursor.execute("SELECT id, password_hash, salt, is_admin FROM users WHERE LOWER(username) = ?", (clean_username,))
+            cursor.execute("SELECT * FROM users WHERE LOWER(username) = ?", (clean_username,))
             row = cursor.fetchone()
             if row:
-                user_id = row["id"]
-                # Ensure is_admin is TRUE in the database
-                cursor.execute("UPDATE users SET is_admin = TRUE, updated_at = ? WHERE id = ?", (now, user_id))
-                # If a new password is provided, update hash using Argon2id
-                if password and len(password) >= 10:
-                    pwd_hash, salt = hash_password(password)
-                    cursor.execute("UPDATE users SET password_hash = ?, salt = ?, updated_at = ? WHERE id = ?", (pwd_hash, salt, now, user_id))
-                conn.commit()
-                return Repository.get_user_by_id(user_id)
+                if not row["is_admin"]:
+                    raise RuntimeError("Administrator username is already in use by a non-admin account.")
+                return Repository._serialize_user_row(row)
             else:
                 # Create the administrator account directly
                 if settings.ENVIRONMENT == "production":
@@ -849,9 +1046,9 @@ class Repository:
         except RuntimeError:
             conn.rollback()
             raise
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            logger.error(f"Failed to provision administrator: {e}")
+            logger.error("Failed to provision administrator.")
             return None
         finally:
             conn.close()
@@ -920,7 +1117,7 @@ class Repository:
                 "status": "created",
                 "idempotency_key": idempotency_key
             }
-        except Exception as e:
+        except Exception:
             conn.rollback()
             # If concurrent insert with same idempotency key succeeded, return existing
             if idempotency_key:
@@ -934,7 +1131,7 @@ class Repository:
                         return dict(existing_key)
                 except Exception:
                     pass
-            logger.error(f"Failed to record payment order: {e}")
+            logger.error("Failed to record payment order.")
             return None
         finally:
             conn.close()
@@ -969,15 +1166,11 @@ class Repository:
                 # Idempotency check: verify that the payment ID matches the original payment
                 if row["razorpay_payment_id"] == razorpay_payment_id:
                     return True, "Payment already verified successfully."
-                else:
-                    logger.warning(
-                        f"Inconsistent payment verification attempt: order {razorpay_order_id} "
-                        f"was paid with {row['razorpay_payment_id']}, but received {razorpay_payment_id}"
-                    )
-                    return False, "Conflicting payment ID for already-paid order."
+                logger.warning("Conflicting payment identifier for an already-paid order.")
+                return False, "Conflicting payment ID for already-paid order."
 
             if row["status"] != "created":
-                return False, f"Order is in invalid state '{row['status']}' for completion."
+                return False, "Order is in an invalid state for completion."
 
             # Concurrency-safe atomic state transition:
             cursor.execute(
@@ -1011,10 +1204,42 @@ class Repository:
                 if concurrent_row and concurrent_row["status"] == "paid" and concurrent_row["razorpay_payment_id"] == razorpay_payment_id:
                     return True, "Payment already completed by concurrent request."
                 return False, "Concurrent update conflict."
-        except Exception as e:
+        except Exception:
             conn.rollback()
-            logger.error(f"Error in verify_and_complete_payment: {e}")
-            return False, f"Database transaction failed: {e}"
+            logger.error("Failed to complete payment transaction.")
+            return False, "Database transaction failed."
+        finally:
+            conn.close()
+
+    @staticmethod
+    def reserve_ai_request(subject: str, limit: int) -> bool:
+        """Atomically reserve one external attempt per subject within the UTC day."""
+        if limit <= 0:
+            return False
+        from backend.app.db.local_db import PostgresConnectionWrapper
+
+        now = datetime.now(timezone.utc)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        conn = get_connection()
+        try:
+            cursor = conn.cursor()
+            if isinstance(conn, PostgresConnectionWrapper):
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtext(?))", ("ai:" + subject,))
+            else:
+                cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(
+                "SELECT COUNT(*) FROM app_events WHERE event_type = 'ai_request' AND metadata = ? AND created_at >= ?",
+                (subject, start),
+            )
+            if cursor.fetchone()[0] >= limit:
+                conn.rollback()
+                return False
+            cursor.execute(
+                "INSERT INTO app_events (id, event_type, metadata, created_at) VALUES (?, 'ai_request', ?, ?)",
+                (str(uuid.uuid4()), subject, now.isoformat()),
+            )
+            conn.commit()
+            return True
         finally:
             conn.close()
 
@@ -1047,18 +1272,7 @@ class Repository:
                    FROM users ORDER BY created_at DESC LIMIT 10"""
             )
             reg_rows = cursor.fetchall()
-            recent_registrations = [
-                {
-                    "id": r["id"],
-                    "username": r["username"] if "username" in r.keys() and r["username"] else (r["email"].split("@")[0] if "email" in r.keys() and r["email"] else "user"),
-                    "email": r["email"] if "email" in r.keys() else None,
-                    "display_name": r["display_name"] if "display_name" in r.keys() else None,
-                    "is_admin": bool(r["is_admin"]) if "is_admin" in r.keys() and r["is_admin"] is not None else False,
-                    "is_email_verified": bool(r["is_email_verified"]) if "is_email_verified" in r.keys() else True,
-                    "created_at": r["created_at"] if "created_at" in r.keys() else None
-                }
-                for r in reg_rows
-            ]
+            recent_registrations = [Repository._serialize_user_row(r) for r in reg_rows]
 
             cursor.execute(
                 """SELECT id, user_id, title, locality_name, lat, lng, created_at, status

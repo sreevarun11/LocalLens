@@ -9,6 +9,7 @@ export const SearchHistoryPage: React.FC = () => {
   const { isAuthenticated, isLoading: authLoading } = useAuth();
 
   const [history, setHistory] = useState<any[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
 
   useEffect(() => {
@@ -25,8 +26,8 @@ export const SearchHistoryPage: React.FC = () => {
   const loadHistory = () => {
     setIsLoading(true);
     api.getSearchHistory()
-      .then((data) => setHistory(data || []))
-      .catch((err) => console.error(err))
+      .then((data) => { setLoadFailed(false); setHistory(data || []); })
+      .catch(() => setLoadFailed(true))
       .finally(() => setIsLoading(false));
   };
 
@@ -76,7 +77,9 @@ export const SearchHistoryPage: React.FC = () => {
       </div>
 
       {/* History List */}
-      {isLoading ? (
+      {loadFailed && !isLoading ? (
+        <p role="alert" className="sheet p-5 text-sm text-slate-700">Couldn’t load your search history. <button type="button" className="text-pine font-semibold" onClick={() => window.location.reload()}>Try again</button></p>
+      ) : isLoading ? (
         <div className="space-y-3">
           {[1, 2, 3, 4, 5].map((i) => (
             <div key={i} className="h-16 bg-slate-100 rounded-2xl animate-pulse" />

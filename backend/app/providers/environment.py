@@ -3,7 +3,7 @@ import json
 import httpx
 import logging
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Any
 from shapely.geometry import shape, Point
 from backend.app.providers.base import AirQualityProvider, WaterQualityProvider, CrimeProvider, StoragePolicy
@@ -156,11 +156,17 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
                 )
 
                 if isinstance(res_aq, httpx.Response) and res_aq.status_code == 200:
-                    aq_data_dict = res_aq.json().get("current", {})
+                    air_response = res_aq.json()
+                    aq_data_dict = air_response.get("current", {})
                     measured_iso = aq_data_dict.get("time")
                     if measured_iso:
                         try:
                             measured_at = datetime.fromisoformat(measured_iso)
+                            # Air data uses UTC by default. Preserve any supplied offset so
+                            # browser and PDF display the same instant regardless of device zone.
+                            if measured_at.tzinfo is None:
+                                offset = timedelta(seconds=air_response.get("utc_offset_seconds", 0))
+                                measured_at = measured_at.replace(tzinfo=timezone(offset))
                         except Exception:
                             measured_at = None
 
@@ -168,7 +174,7 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
                     weather_data_dict = res_w.json()
 
         except Exception as e:
-            logger.error(f"Open-Meteo network error: {e}")
+            logger.error(f"Open-Meteo network error ({type(e).__name__})")
 
         # Parse weather details if available
         weather_obj: WeatherData | None = None
@@ -183,7 +189,7 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
         if weather_data_dict:
             w_curr = weather_data_dict.get("current", {})
             w_code = w_curr.get("weather_code")
-            weather_desc = WMO_WEATHER_CODES.get(w_code, "Fair" if w_code is not None else None)
+            weather_desc = WMO_WEATHER_CODES.get(w_code)
             temp_c = w_curr.get("temperature_2m")
             app_temp_c = w_curr.get("apparent_temperature_c", w_curr.get("apparent_temperature"))
             humidity_pct = w_curr.get("relative_humidity_2m")
@@ -205,10 +211,6 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
                             precip_prob = prob_list[idx]
                         break
 
-            if uv_idx is None and uv_list:
-                uv_idx = uv_list[0]
-            if precip_prob is None and prob_list:
-                precip_prob = prob_list[0]
 
             weather_obj = WeatherData(
                 temperature_c=temp_c,
@@ -248,7 +250,9 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
         )
 
         has_aqi = aq_data.aqi is not None
-        has_weather = weather_obj is not None
+        has_weather = any(value is not None for value in (temp_c, humidity_pct, wind_speed, uv_idx, precip_prob, weather_desc))
+        if not has_weather:
+            aq_data.weather = None
 
         if not has_aqi and not has_weather:
             return ModuleResult[AirQualityData](
@@ -282,7 +286,7 @@ class OpenMeteoAirQualityProvider(AirQualityProvider):
                 note=cams_meta["coverage_note"]
             ),
             fetched_at=datetime.utcnow(),
-            measured_at=measured_at or datetime.utcnow(),
+            measured_at=measured_at,
             source_updated_at=measured_at,
             limitations=limitations
         )
@@ -488,7 +492,7 @@ class OpenAQAirQualityProvider(AirQualityProvider):
                 )
 
         except Exception as e:
-            logger.error(f"OpenAQ provider error: {e}")
+            logger.error(f"OpenAQ provider error ({type(e).__name__})")
             return ModuleResult[AirQualityData](
                 module="environment",
                 status="error",
@@ -500,6 +504,42 @@ class OpenAQAirQualityProvider(AirQualityProvider):
                 limitations=["OpenAQ service encountered a connection error."],
                 message="OpenAQ ground station service temporarily unavailable."
             )
+
+
+# Expanded Hyderabad urban suburb -> Telangana mandal mapping (supports border-split suburbs)
+HYDERABAD_URBAN_LOCALITY_MAP: dict[str, dict[str, str] | list[dict[str, str]]] = {
+    "kompally": {"mandal": "quthbullapur", "district": "Medchal Malkajgiri"},
+    "suchitra": {"mandal": "quthbullapur", "district": "Medchal Malkajgiri"},
+    "jeedimetla": {"mandal": "quthbullapur", "district": "Medchal Malkajgiri"},
+    "medchal": {"mandal": "medchal", "district": "Medchal Malkajgiri"},
+    "alwal": {"mandal": "alwal", "district": "Medchal Malkajgiri"},
+    "sainikpuri": {"mandal": "kapra", "district": "Medchal Malkajgiri"},
+    "kapra": {"mandal": "kapra", "district": "Medchal Malkajgiri"},
+    "bowenpally": [
+        {"mandal": "tirumalgiri", "district": "Hyderabad"},
+        {"mandal": "balanagar", "district": "Medchal Malkajgiri"},
+    ],
+    "rasoolpura": {"mandal": "tirumalgiri", "district": "Hyderabad"},
+    "bachupally": {"mandal": "bachupally", "district": "Medchal Malkajgiri"},
+    "nizampet": {"mandal": "bachupally", "district": "Medchal Malkajgiri"},
+    "miyapur": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "kukatpally": {"mandal": "kukatpally", "district": "Medchal Malkajgiri"},
+    "chandanagar": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "kondapur": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "madhapur": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "gachibowli": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "hitec city": {"mandal": "serilingampally", "district": "Ranga Reddy"},
+    "manikonda": {"mandal": "gandipet", "district": "Ranga Reddy"},
+    "tellapur": {"mandal": "ramachandrapuram", "district": "Sangareddy"},
+    "kokapet": {"mandal": "gandipet", "district": "Ranga Reddy"},
+    "uppal": {"mandal": "uppal", "district": "Medchal Malkajgiri"},
+    "lb nagar": {"mandal": "saroornagar", "district": "Ranga Reddy"},
+    "l b nagar": {"mandal": "saroornagar", "district": "Ranga Reddy"},
+    "attapur": [
+        {"mandal": "rajendranagar", "district": "Ranga Reddy"},
+        {"mandal": "bahadurpura", "district": "Hyderabad"},
+    ],
+}
 
 
 class TelanganaWaterQualityProvider(WaterQualityProvider):
@@ -516,6 +556,8 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
     def __init__(self):
         self._loaded = False
         self._dataset: dict | None = None
+        self._mandals_2024: dict[str, dict] = {}
+        self._metadata_2024: dict = {}
         self._district_polygons: list[tuple[str, any]] = []
         self._init_data()
 
@@ -525,6 +567,7 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
         backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         data_dir = os.path.join(backend_dir, "data")
         water_json_path = os.path.join(data_dir, "telangana_water_resources.json")
+        water_2024_path = os.path.join(data_dir, "telangana_water_resources_2024.json")
         geojson_path = os.path.join(data_dir, "telangana_districts.geojson")
 
         if os.path.exists(water_json_path):
@@ -532,7 +575,16 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
                 with open(water_json_path, "r", encoding="utf-8") as f:
                     self._dataset = json.load(f)
             except Exception as e:
-                logger.error(f"Failed to load telangana_water_resources.json: {e}")
+                logger.error(f"Failed to load telangana_water_resources.json ({type(e).__name__})")
+
+        if os.path.exists(water_2024_path):
+            try:
+                with open(water_2024_path, "r", encoding="utf-8") as f:
+                    data_2024 = json.load(f)
+                self._mandals_2024 = data_2024.get("mandals_by_key", {})
+                self._metadata_2024 = data_2024.get("metadata", {})
+            except Exception as e:
+                logger.error(f"Failed to load telangana_water_resources_2024.json ({type(e).__name__})")
 
         if os.path.exists(geojson_path):
             try:
@@ -544,7 +596,7 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
                     if dname and geom:
                         self._district_polygons.append((dname, shape(geom)))
             except Exception as e:
-                logger.error(f"Failed to load telangana_districts.geojson: {e}")
+                logger.error(f"Failed to load telangana_districts.geojson ({type(e).__name__})")
 
         self._loaded = True
 
@@ -679,26 +731,37 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
         # Mandal-level resolution with verified district constraint and exact token/alias matching
         mandal_name = None
         mandal_category = None
+        category_year = 2022
         data_level: Literal["mandal", "district"] = "district"
         ocs_mandals = self._dataset.get("ocs_mandals", {})
-        urban_locality_map = self._dataset.get("urban_locality_map", {})
+        urban_locality_map: dict[str, dict | list] = {
+            **self._dataset.get("urban_locality_map", {}),
+            **HYDERABAD_URBAN_LOCALITY_MAP,
+        }
+
+        def _pick_mandal_for_district(entry: dict | list, dist_name: str) -> str | None:
+            entries = entry if isinstance(entry, list) else [entry]
+            norm_dist = self._normalize_name(dist_name)
+            for item in entries:
+                if self._normalize_name(item.get("district", "")) == norm_dist:
+                    return item.get("mandal")
+            return None
 
         if locality:
-            norm_loc = self._normalize_name(locality)
+            import re
+            norm_loc = re.sub(r"\s+", " ", self._normalize_name(locality)).strip()
             loc_tokens = set(norm_loc.split())
 
             # 1. Check validated urban locality-to-mandal mappings within the matched district
             matched_m_key = None
             if norm_loc in urban_locality_map:
-                map_entry = urban_locality_map[norm_loc]
-                if self._normalize_name(map_entry.get("district", "")) == self._normalize_name(canonical_dname):
-                    matched_m_key = map_entry.get("mandal")
+                matched_m_key = _pick_mandal_for_district(urban_locality_map[norm_loc], canonical_dname)
             else:
-                for token in loc_tokens:
-                    if token in urban_locality_map:
-                        map_entry = urban_locality_map[token]
-                        if self._normalize_name(map_entry.get("district", "")) == self._normalize_name(canonical_dname):
-                            matched_m_key = map_entry.get("mandal")
+                for map_key in sorted(urban_locality_map.keys(), key=len, reverse=True):
+                    if re.search(rf"\b{re.escape(map_key)}\b", norm_loc):
+                        candidate_m = _pick_mandal_for_district(urban_locality_map[map_key], canonical_dname)
+                        if candidate_m:
+                            matched_m_key = candidate_m
                             break
 
             # 2. Check OCS mandals registry belonging strictly to this district
@@ -709,29 +772,44 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
                             matched_m_key = m_key
                             break
 
+            # 3. Check full 2024 CGWB mandal registry for non-OCS / Safe mandals in this district
+            if not matched_m_key and self._mandals_2024:
+                norm_dist_prefix = self._normalize_name(canonical_dname)
+                for m_full_key, m_val in self._mandals_2024.items():
+                    if self._normalize_name(m_val.get("district", "")) == norm_dist_prefix:
+                        m_clean = self._normalize_name(m_val.get("mandal", ""))
+                        if m_clean and (norm_loc == m_clean or m_clean in loc_tokens or re.search(rf"\b{re.escape(m_clean)}\b", norm_loc)):
+                            matched_m_key = m_clean
+                            break
+
             if matched_m_key and matched_m_key in ocs_mandals:
                 m_info = ocs_mandals[matched_m_key]
                 mandal_name = matched_m_key.title()
                 mandal_category = m_info.get("category")
                 data_level = "mandal"
+            elif matched_m_key and self._mandals_2024:
+                alias_2024 = {"bachupally": "bachpalle"}.get(matched_m_key, matched_m_key)
+                lookup_key = f"{canonical_dname.lower()}:{alias_2024}"
+                m_info_2024 = self._mandals_2024.get(lookup_key) or self._mandals_2024.get(f"{self._normalize_name(canonical_dname).replace(' ', '')}:{alias_2024}")
+                if m_info_2024:
+                    mandal_name = str(m_info_2024.get("mandal") or matched_m_key.title()).replace("_", " ")
+                    mandal_category = m_info_2024.get("category")
+                    category_year = 2024
+                    data_level = "mandal"
 
-        assessment_cat = mandal_category or d_rec.get("category", "Safe")
+        assessment_cat = mandal_category if data_level == "mandal" else d_rec.get("category")
+        sources = [source_info]
+        if category_year == 2024:
+            sources.insert(0, source_info.model_copy(update={
+                "name": f"{self.name} • Mandal assessment 2024",
+                "url": self._metadata_2024.get("official_url"),
+            }))
 
-        m_counts = d_rec.get("mandals", {})
-        total_m = m_counts.get("total", 0)
-        safe_m = m_counts.get("safe", 0)
-        semi_m = m_counts.get("semi_critical", 0)
-        crit_m = m_counts.get("critical", 0)
-        oe_m = m_counts.get("over_exploited", 0)
-
-        summary_parts = [f"{safe_m}/{total_m} Safe"]
-        if semi_m > 0:
-            summary_parts.append(f"{semi_m} Semi-Critical")
-        if crit_m > 0:
-            summary_parts.append(f"{crit_m} Critical")
-        if oe_m > 0:
-            summary_parts.append(f"{oe_m} Over-Exploited")
-        mandals_summary_text = f"{canonical_dname} District ({', '.join(summary_parts)})"
+        m_counts = d_rec.get("mandals") or {}
+        total_m = m_counts.get("total")
+        labels = {"safe": "Safe", "semi_critical": "Semi-Critical", "critical": "Critical", "over_exploited": "Over-Exploited"}
+        summary_parts = [f"{m_counts[k]} {label}" for k, label in labels.items() if m_counts.get(k) is not None]
+        mandals_summary_text = f"{canonical_dname} District ({', '.join(summary_parts)})" if summary_parts else None
 
         meta = self._dataset.get("metadata", {})
         rep_year = meta.get("reporting_period", "Assessment Year 2022 (As on May, 2022 / Water Year 2021-22)")
@@ -751,7 +829,9 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
             geo_res_label = f"District: {canonical_dname} (Regional Aggregate)"
 
         water_data = WaterQualityData(
-            sample_count=total_m,
+            sample_count=total_m or 0,
+            category_year=category_year if assessment_cat else None,
+            district_year=2022,
             data_level=data_level,
             district_name=canonical_dname,
             district_code=d_rec.get("dt_code"),
@@ -776,8 +856,6 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
             disclaimer=disclaimer
         )
 
-        measured_at_dt = datetime(2022, 5, 31, 0, 0, 0)
-        source_updated_dt = datetime(2024, 1, 15, 0, 0, 0)
 
         specific_limitations = [
             "Groundwater assessment categories (Safe / Semi-Critical / Critical / Over-Exploited) evaluate regional aquifer recharge vs extraction balances and do NOT certify drinking-water potability.",
@@ -786,22 +864,24 @@ class TelanganaWaterQualityProvider(WaterQualityProvider):
             "Building-level tap-water quality, Krishna/Godavari municipal piped supply schedules, TDS, hardness, pH, and private borewell depth require on-site testing and local records."
         ]
         if data_level == "mandal":
-            specific_limitations.insert(0, f"Mandal category '{assessment_cat}' for {mandal_name} is derived from CGWB Annexure IV OCS registry. Mandal-specific extraction percentage is not published in state summary tables; parent {canonical_dname} district aggregate is {district_soe}%.")
-
+            specific_limitations.insert(0, f"{mandal_name} mandal classification uses the {category_year} assessment. District figures use the 2022 baseline.")
+            if district_soe is not None:
+                specific_limitations.append(f"The parent {canonical_dname} district aggregate is {district_soe}% for 2022.")
+        if not assessment_cat:
+            specific_limitations.insert(0, "An assessment category is unavailable for this area.")
         return ModuleResult[WaterQualityData](
             module="water",
-            status="available",
+            status="available" if assessment_cat else "limited",
             provenance_kind="official_dataset",
             data=water_data,
-            sources=[source_info],
+            sources=sources,
             coverage=Coverage(
                 granularity=data_level,
                 radius_m=None,
                 note=f"Official CGWB GEC-2015 assessment for {canonical_dname} district." if data_level == "district" else f"Official CGWB mandal assessment for {mandal_name}, {canonical_dname}."
             ),
             fetched_at=datetime.utcnow(),
-            source_updated_at=source_updated_dt,
-            measured_at=measured_at_dt,
+
             limitations=specific_limitations,
             served_from="live"
         )

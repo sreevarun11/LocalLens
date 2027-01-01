@@ -6,8 +6,8 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 import httpx
 
+from tests import app, requires_live_provider
 from backend.app.evidence.builder import EvidenceBuilder
-from backend.app.main import app
 from backend.app.providers.routing import GoogleRoutesProvider, OSRMRouteProvider, validate_coordinates
 from backend.app.schemas.base import Coverage, DataSourceInfo, ModuleResult
 from backend.app.schemas.location import Coordinates
@@ -59,6 +59,7 @@ class TestRoutingStage3(unittest.TestCase):
         self.assertEqual(driving.duration_min, 0)
         self.assertEqual(driving.status, "available")
 
+    @requires_live_provider
     def test_osrm_valid_route_live(self):
         """Test real road-network routing between Gachibowli and HITEC City via public OSRM."""
         origin = Coordinates(lat=17.4401, lng=78.3489)  # Gachibowli
@@ -100,7 +101,8 @@ class TestRoutingStage3(unittest.TestCase):
         origin = Coordinates(lat=17.4401, lng=78.3489)
         dest = Coordinates(lat=17.4435, lng=78.3772)
 
-        res = asyncio.run(slow_osrm.get_commute(origin, dest, "HITEC City"))
+        with patch("httpx.AsyncClient.get", side_effect=httpx.ReadTimeout("test timeout")):
+            res = asyncio.run(slow_osrm.get_commute(origin, dest, "HITEC City"))
         self.assertEqual(res.status, "error")
         self.assertIn("timed out", res.message.lower())
         self.assertEqual(res.data.traffic_claim, "Routing request timed out.")
